@@ -230,4 +230,31 @@ void ClipboardTests::equalClipboards()
   clipboard2.close();
 }
 
+namespace {
+class UnavailableClipboard : public IClipboard
+{
+public:
+  bool open(Time) const override { return false; }
+  void close() const override { QFAIL("close called without successful open"); }
+  bool empty() override { return false; }
+  void add(Format, const std::string &) override {}
+  Time getTime() const override { return 0; }
+  bool has(Format) const override { return false; }
+  std::string get(Format) const override { return {}; }
+};
+} // namespace
+
+void ClipboardTests::failedSourceLeavesDestinationUnchanged()
+{
+  Clipboard destination;
+  QVERIFY(destination.open(0));
+  destination.add(IClipboard::Format::Text, kTestString1);
+  destination.close();
+  UnavailableClipboard source;
+  QVERIFY(!Clipboard::copy(&destination, &source));
+  QVERIFY(destination.open(0));
+  QCOMPARE(destination.get(IClipboard::Format::Text), kTestString1);
+  destination.close();
+}
+
 QTEST_MAIN(ClipboardTests)

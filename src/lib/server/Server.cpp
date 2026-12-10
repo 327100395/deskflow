@@ -1447,13 +1447,21 @@ void Server::onClipboardChanged(const BaseClientProxy *sender, ClipboardID id, u
     return;
   }
 
-  // should be the expected client
-  assert(sender == m_clients.find(clipboard.m_clipboardOwner)->second);
+  // An update may arrive after the original owner disconnected or a newer grab.
+  const auto owner = m_clients.find(clipboard.m_clipboardOwner);
+  if (owner == m_clients.end() || owner->second != sender) {
+    LOG_DEBUG("ignoring clipboard update from a computer that is no longer the owner");
+    return;
+  }
 
-  // get data
-  sender->getClipboard(id, &clipboard.m_clipboard);
+  // Avoid replacing the cached clipboard with a failed or oversized native read.
+  Clipboard candidate;
+  if (!sender->getClipboard(id, &candidate)) {
+    LOG_WARN("clipboard temporarily unavailable; retaining previous sync state");
+    return;
+  }
 
-  std::string data = clipboard.m_clipboard.marshall();
+  std::string data = candidate.marshall();
   if (data.size() > m_maximumClipboardSize * 1024) {
     LOG_WARN("not sending clipboard data, exceeds limit: %i KB", m_maximumClipboardSize);
     return;
@@ -1466,6 +1474,9 @@ void Server::onClipboardChanged(const BaseClientProxy *sender, ClipboardID id, u
   }
 
   // got new data
+  if (!Clipboard::copy(&clipboard.m_clipboard, &candidate)) {
+    return;
+  }
   LOG_INFO("computer \"%s\" updated clipboard %d", clipboard.m_clipboardOwner.c_str(), id);
   clipboard.m_clipboardData = data;
 
