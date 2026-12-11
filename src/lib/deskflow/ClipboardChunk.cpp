@@ -78,7 +78,8 @@ ClipboardChunk *ClipboardChunk::end(ClipboardID id, uint32_t sequence)
 
 TransferState ClipboardChunk::assemble(
     deskflow::IStream *stream, std::string &dataCached, ClipboardID &id, uint32_t &sequence,
-    ClipboardChunkAssemblyState &state, size_t maxDataSize
+    ClipboardChunkAssemblyState &state, size_t maxDataSize, bool supportsOffers,
+    const ClipboardReceiveApproval *approval
 )
 {
   using enum TransferState;
@@ -88,7 +89,7 @@ TransferState ClipboardChunk::assemble(
     state = {};
     clearCachedData(dataCached);
   };
-  auto isOversize = [&]() { return state.expectedSize > maxDataSize; };
+  auto isOversize = [&]() { return state.discarding; };
 
   if (!ProtocolUtil::readf(stream, kMsgDClipboard + 4, &id, &sequence, &mark, &data)) {
     reset();
@@ -99,6 +100,23 @@ TransferState ClipboardChunk::assemble(
     LOG_ERR("clipboard chunk invalid id: %d", id);
     reset();
     return Error;
+  }
+
+  if (supportsOffers &&
+      (mark == ChunkType::DataOffer || mark == ChunkType::DataAccept || mark == ChunkType::DataDecline)) {
+    if (!(sequence & kLargeClipboardTokenBit))
+      return Error;
+    if (mark == ChunkType::DataOffer) {
+      bool ok = false;
+      const auto bytes = QString::fromStdString(data).toULongLong(&ok);
+      if (!ok || bytes == 0 || bytes > kMaximumLargeClipboardBytes)
+        return Error;
+      state.offeredBytes = static_cast<size_t>(bytes);
+      return Offered;
+    }
+    if (!data.empty())
+      return Error;
+    return mark == ChunkType::DataAccept ? Accepted : Declined;
   }
 
   if (mark == ChunkType::DataStart) {
@@ -114,26 +132,33 @@ TransferState ClipboardChunk::assemble(
     state.expectedSize = static_cast<size_t>(expected);
     state.active = true;
     state.progressPercent = 0;
+    state.id = id;
+    state.sequence = sequence;
+    const bool large = supportsOffers && (sequence & kLargeClipboardTokenBit);
+    const bool approved = approval && approval->id == id && approval->token == sequence &&
+                          approval->bytes == state.expectedSize && state.expectedSize <= kMaximumLargeClipboardBytes;
+    state.discarding = large ? !approved : state.expectedSize > maxDataSize;
 
     if (isOversize()) {
       LOG_WARN("not receiving clipboard data, exceeds limit, size: %zu, limit: %zu", state.expectedSize, maxDataSize);
       return Oversize;
     }
 
-    if (state.expectedSize >= 512 * 1024) {
+    if (state.expectedSize >= 512 * 1024 || (supportsOffers && (sequence & kLargeClipboardTokenBit))) {
       LOG_INFO("clipboard receive progress: 0%% (0/%zu bytes)", state.expectedSize);
     }
     LOG_DEBUG("start receiving clipboard data, expected size=%zu", state.expectedSize);
     return Started;
   } else if (mark == ChunkType::DataChunk) {
-    if (!state.active) {
-      LOG_ERR("clipboard data chunk before start");
+    if (!state.active || state.id != id || state.sequence != sequence) {
+      LOG_ERR("clipboard data chunk has no matching start");
       reset();
       return Error;
     }
 
     // sender keeps streaming after an oversize start; drop silently, already logged at start
-    if (isOversize()) {
+    if (isOversize() || maxDataSize == 0) {
+      state.discarding = true;
       return Oversize;
     }
 
@@ -150,19 +175,19 @@ TransferState ClipboardChunk::assemble(
     if (state.expectedSize != 0) {
       // Use floating-point division to avoid overflowing when calculating percent.
       // Reserve 100% for the successfully validated end marker.
-      const auto percent = static_cast<unsigned int>(
-          std::min(99.0L, 100.0L * static_cast<long double>(dataCached.size()) /
-                              static_cast<long double>(state.expectedSize))
-      );
-      if (state.expectedSize >= 512 * 1024 && percent / 10 > state.progressPercent / 10) {
+      const auto percent = static_cast<unsigned int>(std::min(
+          99.0L, 100.0L * static_cast<long double>(dataCached.size()) / static_cast<long double>(state.expectedSize)
+      ));
+      if ((state.expectedSize >= 512 * 1024 || (supportsOffers && (sequence & kLargeClipboardTokenBit))) &&
+          percent / 10 > state.progressPercent / 10) {
         LOG_INFO("clipboard receive progress: %u%% (%zu/%zu bytes)", percent, dataCached.size(), state.expectedSize);
       }
       state.progressPercent = percent;
     }
     return TransferState::InProgress;
   } else if (mark == ChunkType::DataEnd) {
-    if (!state.active) {
-      LOG_ERR("clipboard end chunk before start");
+    if (!state.active || state.id != id || state.sequence != sequence) {
+      LOG_ERR("clipboard end chunk has no matching start");
       reset();
       return Error;
     }
@@ -181,7 +206,7 @@ TransferState ClipboardChunk::assemble(
       return Error;
     }
     state.progressPercent = 100;
-    if (state.expectedSize >= 512 * 1024) {
+    if (state.expectedSize >= 512 * 1024 || (supportsOffers && (sequence & kLargeClipboardTokenBit))) {
       LOG_INFO("clipboard receive progress: 100%% (%zu/%zu bytes)", dataCached.size(), state.expectedSize);
     }
     return Finished;
@@ -190,6 +215,16 @@ TransferState ClipboardChunk::assemble(
   LOG_ERR("unknown clipboard chunk mark");
   reset();
   return Error;
+}
+
+ClipboardChunk *ClipboardChunk::control(ClipboardID id, uint32_t token, uint8_t mark, size_t bytes)
+{
+  std::string content;
+  if (mark == ChunkType::DataOffer)
+    content = std::to_string(bytes);
+  auto *chunk = start(id, token, content);
+  chunk->m_chunk[5] = mark;
+  return chunk;
 }
 
 void ClipboardChunk::send(deskflow::IStream *stream, void *data)

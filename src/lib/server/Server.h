@@ -12,10 +12,13 @@
 #include "base/Stopwatch.h"
 #include "common/NetworkProtocol.h"
 #include "deskflow/Clipboard.h"
+#include "deskflow/ClipboardChunk.h"
+#include "deskflow/ClipboardConsent.h"
 #include "deskflow/ClipboardTypes.h"
 #include "deskflow/KeyTypes.h"
 #include "deskflow/MouseTypes.h"
 #include "server/Config.h"
+#include <chrono>
 
 #include <climits>
 #include <map>
@@ -199,6 +202,11 @@ public:
   void getClients(std::vector<std::string> &list) const;
   void sendConnectedClientsIpc() const;
   size_t getMaximumClipboardSizeBytes() const;
+  void receiveClipboardData(BaseClientProxy *source, ClipboardID id, uint32_t seq);
+  void receiveClipboardOffer(BaseClientProxy *source, ClipboardID id, uint32_t token, size_t bytes);
+  void receiveClipboardDecision(BaseClientProxy *target, ClipboardID id, uint32_t token, bool accepted);
+  ClipboardReceiveApproval largeClipboardApproval(const BaseClientProxy *source) const;
+  void receiveApprovedClipboard(BaseClientProxy *source, ClipboardID id, uint32_t token, std::string data);
 
   //@}
 
@@ -326,6 +334,11 @@ private:
 
   // event processing
   void onClipboardChanged(const BaseClientProxy *sender, ClipboardID id, uint32_t seqNum);
+  void beginLargeClipboardOffer(
+      BaseClientProxy *source, ClipboardID id, uint32_t token, size_t bytes, std::string data = {}
+  );
+  void pollLargeClipboardOffer();
+  void cancelLargeClipboardOffer();
   void onScreensaver(bool activated);
   void onKeyDown(KeyID, KeyModifierMask, KeyButton, const std::string &, const char *computers);
   void onKeyUp(KeyID, KeyModifierMask, KeyButton, const char *computers);
@@ -370,6 +383,7 @@ private:
     std::string m_clipboardData;
     std::string m_clipboardOwner;
     uint32_t m_clipboardSeqNum = 0;
+    bool m_pendingLegacyGrab = false;
   };
   // Order suggested by clang
 
@@ -418,6 +432,20 @@ private:
 
   // clipboard cache
   ClipboardInfo m_clipboards[kClipboardEnd];
+  struct LargeClipboardOffer
+  {
+    BaseClientProxy *source = nullptr;
+    ClipboardReceiveApproval sourceOffer;
+    uint32_t relayToken = 0;
+    bool relayRequested = false;
+    std::string data;
+    // 0 awaiting choice, 1 accepted, -1 declined, 2 delivered.
+    std::map<BaseClientProxy *, int> targets;
+    std::shared_ptr<deskflow::ClipboardConsent> localConsent;
+    std::chrono::steady_clock::time_point deadline;
+  } m_largeClipboard;
+  uint32_t m_largeClipboardCounter = 0;
+  EventQueueTimer *m_largeClipboardTimer = nullptr;
 
   // used in hello message sent to the client
   NetworkProtocol m_protocol = NetworkProtocol::Barrier;

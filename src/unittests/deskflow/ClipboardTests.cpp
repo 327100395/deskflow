@@ -9,6 +9,10 @@
 #include "ClipboardTests.h"
 
 #include "deskflow/Clipboard.h"
+#include "deskflow/FileClipboardBundle.h"
+#include <QFile>
+#include <QFileInfo>
+#include <QTemporaryDir>
 
 void ClipboardTests::initTestCase()
 {
@@ -234,13 +238,33 @@ namespace {
 class UnavailableClipboard : public IClipboard
 {
 public:
-  bool open(Time) const override { return false; }
-  void close() const override { QFAIL("close called without successful open"); }
-  bool empty() override { return false; }
-  void add(Format, const std::string &) override {}
-  Time getTime() const override { return 0; }
-  bool has(Format) const override { return false; }
-  std::string get(Format) const override { return {}; }
+  bool open(Time) const override
+  {
+    return false;
+  }
+  void close() const override
+  {
+    QFAIL("close called without successful open");
+  }
+  bool empty() override
+  {
+    return false;
+  }
+  void add(Format, const std::string &) override
+  {
+  }
+  Time getTime() const override
+  {
+    return 0;
+  }
+  bool has(Format) const override
+  {
+    return false;
+  }
+  std::string get(Format) const override
+  {
+    return {};
+  }
 };
 } // namespace
 
@@ -255,6 +279,28 @@ void ClipboardTests::failedSourceLeavesDestinationUnchanged()
   QVERIFY(destination.open(0));
   QCOMPARE(destination.get(IClipboard::Format::Text), kTestString1);
   destination.close();
+}
+
+void ClipboardTests::fileBundleRoundTrip()
+{
+  QTemporaryDir source;
+  QVERIFY(source.isValid());
+  const auto path = source.filePath("unknown.fixture");
+  QFile file(path);
+  QVERIFY(file.open(QIODevice::WriteOnly));
+  const QByteArray bytes("A\0B", 3);
+  QCOMPARE(file.write(bytes), qint64(3));
+  file.close();
+  const auto bundle = deskflow::fileclipboard::pack({path});
+  QVERIFY(deskflow::fileclipboard::valid(bundle));
+  QVERIFY(!deskflow::fileclipboard::valid(bundle.substr(0, bundle.size() - 1)));
+  QVERIFY(deskflow::fileclipboard::pathsFromUris("https://example.com/file").isEmpty());
+  const auto restored = deskflow::fileclipboard::materialize(bundle);
+  QCOMPARE(restored.size(), 1);
+  QCOMPARE(QFileInfo(restored.front()).fileName(), QString("unknown.fixture"));
+  QFile result(restored.front());
+  QVERIFY(result.open(QIODevice::ReadOnly));
+  QCOMPARE(result.readAll(), bytes);
 }
 
 QTEST_MAIN(ClipboardTests)

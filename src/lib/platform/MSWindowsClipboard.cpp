@@ -9,10 +9,14 @@
 #include "platform/MSWindowsClipboard.h"
 
 #include "base/Log.h"
+#include "deskflow/FileClipboardBundle.h"
 #include "platform/MSWindowsClipboardBitmapConverter.h"
 #include "platform/MSWindowsClipboardFacade.h"
 #include "platform/MSWindowsClipboardHTMLConverter.h"
 #include "platform/MSWindowsClipboardUTF16Converter.h"
+#include <cstring>
+#include <shellapi.h>
+#include <shlobj.h>
 
 //
 // MSWindowsClipboard
@@ -84,6 +88,32 @@ bool MSWindowsClipboard::empty()
 
 void MSWindowsClipboard::add(Format format, const std::string &data)
 {
+  if (format == Format::Files) {
+    const auto paths = deskflow::fileclipboard::materialize(data);
+    if (paths.isEmpty())
+      return;
+    std::wstring list;
+    for (const auto &path : paths) {
+      list += path.toStdWString();
+      list += L'\0';
+    }
+    list += L'\0';
+    const auto bytes = list.size() * sizeof(wchar_t);
+    auto handle = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, sizeof(DROPFILES) + bytes);
+    if (!handle)
+      return;
+    auto *header = static_cast<DROPFILES *>(GlobalLock(handle));
+    if (!header) {
+      GlobalFree(handle);
+      return;
+    }
+    header->pFiles = sizeof(DROPFILES);
+    header->fWide = TRUE;
+    std::memcpy(reinterpret_cast<char *>(header) + sizeof(DROPFILES), list.data(), bytes);
+    GlobalUnlock(handle);
+    m_facade->write(handle, CF_HDROP);
+    return;
+  }
   // exit early if there is no data to prevent spurious "failed to convert clipboard data" errors
   if (data.empty()) {
     LOG_DEBUG("not adding 0 bytes to clipboard format: %d", format);
@@ -154,6 +184,8 @@ IClipboard::Time MSWindowsClipboard::getTime() const
 
 bool MSWindowsClipboard::has(Format format) const
 {
+  if (format == Format::Files)
+    return IsClipboardFormatAvailable(CF_HDROP) != 0;
   for (ConverterList::const_iterator index = m_converters.begin(); index != m_converters.end(); ++index) {
     IMSWindowsClipboardConverter *converter = *index;
     if (converter->getFormat() == format) {
@@ -167,6 +199,25 @@ bool MSWindowsClipboard::has(Format format) const
 
 std::string MSWindowsClipboard::get(Format format) const
 {
+  if (format == Format::Files) {
+    const auto drop = static_cast<HDROP>(GetClipboardData(CF_HDROP));
+    if (!drop)
+      return {};
+    const auto count = DragQueryFileW(drop, 0xffffffff, nullptr, 0);
+    if (!count || count > deskflow::fileclipboard::kMaxFiles)
+      return {};
+    QStringList paths;
+    for (UINT i = 0; i < count; ++i) {
+      const auto length = DragQueryFileW(drop, i, nullptr, 0);
+      if (!length || length > 32767)
+        return {};
+      std::wstring path(length + 1, L'\0');
+      if (DragQueryFileW(drop, i, path.data(), length + 1) != length)
+        return {};
+      paths.append(QString::fromWCharArray(path.data(), length));
+    }
+    return deskflow::fileclipboard::pack(paths);
+  }
   // find the converter for the first clipboard format we can handle
   IMSWindowsClipboardConverter *converter = nullptr;
   for (ConverterList::const_iterator index = m_converters.begin(); index != m_converters.end(); ++index) {

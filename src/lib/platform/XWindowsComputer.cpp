@@ -27,6 +27,10 @@
 #include "platform/XWindowsScreenSaver.h"
 #include "platform/XWindowsUtil.h"
 
+#ifdef HAVE_XFIXES
+#include <X11/extensions/Xfixes.h>
+#endif
+
 #include <X11/X.h>
 #include <X11/Xutil.h>
 #include <algorithm>
@@ -185,6 +189,15 @@ XWindowsComputer::~XWindowsComputer()
 
 void XWindowsComputer::enable()
 {
+#ifdef HAVE_XFIXES
+  int eventBase, errorBase;
+  if (XFixesQueryExtension(m_display, &eventBase, &errorBase)) {
+    m_xfixesEventBase = eventBase;
+    for (const auto *clipboard : m_clipboard) {
+      XFixesSelectSelectionInput(m_display, m_window, clipboard->getSelection(), XFixesSetSelectionOwnerNotifyMask);
+    }
+  }
+#endif
   if (!m_isPrimary) {
     // get the keyboard control state
     XKeyboardState keyControl;
@@ -206,6 +219,14 @@ void XWindowsComputer::enable()
 
 void XWindowsComputer::disable()
 {
+#ifdef HAVE_XFIXES
+  if (m_xfixesEventBase >= 0) {
+    for (const auto *clipboard : m_clipboard) {
+      XFixesSelectSelectionInput(m_display, m_window, clipboard->getSelection(), 0);
+    }
+    m_xfixesEventBase = -1;
+  }
+#endif
   // release input context focus
   if (m_ic != nullptr) {
     XUnsetICFocus(m_ic);
@@ -1090,6 +1111,18 @@ void XWindowsComputer::handleSystemEvent(const Event &event)
   auto *xevent = static_cast<XEvent *>(event.getData());
   assert(xevent != nullptr);
 
+#ifdef HAVE_XFIXES
+  if (m_xfixesEventBase >= 0 && xevent->type == m_xfixesEventBase + XFixesSelectionNotify) {
+    const auto *selection = reinterpret_cast<const XFixesSelectionNotifyEvent *>(xevent);
+    const auto id = getClipboardID(selection->selection);
+    if (id != kClipboardEnd && selection->owner != None && selection->owner != m_window) {
+      m_clipboard[id]->lost(selection->selection_timestamp);
+      sendClipboardEvent(EventTypes::ClipboardGrabbed, id);
+    }
+    return;
+  }
+#endif
+
   // update key state
   bool isRepeat = false;
   if (m_isPrimary) {
@@ -1216,7 +1249,10 @@ void XWindowsComputer::handleSystemEvent(const Event &event)
     ClipboardID id = getClipboardID(xevent->xselectionclear.selection);
     if (id != kClipboardEnd) {
       m_clipboard[id]->lost(xevent->xselectionclear.time);
-      sendClipboardEvent(EventTypes::ClipboardGrabbed, id);
+      // XFixes also reports the new owner, including repeated local copies.
+      if (m_xfixesEventBase < 0) {
+        sendClipboardEvent(EventTypes::ClipboardGrabbed, id);
+      }
       return;
     }
   } break;

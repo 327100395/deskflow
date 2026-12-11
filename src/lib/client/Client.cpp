@@ -193,7 +193,7 @@ NetworkAddress Client::getServerAddress() const
 
 size_t Client::getMaximumClipboardReceiveSizeBytes() const
 {
-  return m_maximumClipboardSize * 1024;
+  return m_enableClipboard ? m_maximumClipboardSize * 1024 : 0;
 }
 
 void *Client::getEventTarget() const
@@ -237,8 +237,8 @@ bool Client::leave()
 
   m_computer->leave();
 
-  if (m_enableClipboard) {
-    // send clipboards that we own and that have changed
+  if (m_enableClipboard && !m_immediateClipboard) {
+    // Legacy servers still send on focus change.
     for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
       if (m_ownClipboard[id]) {
         sendClipboard(id);
@@ -378,6 +378,8 @@ void Client::sendClipboard(ClipboardID id)
   // note -- m_mutex must be locked on entry
   assert(m_computer != nullptr);
   assert(m_server != nullptr);
+  if (!m_ready || !m_enableClipboard || !m_maximumClipboardSize)
+    return;
 
   // get clipboard data.  set the clipboard time to the last
   // clipboard time before getting the data from the computer
@@ -396,8 +398,23 @@ void Client::sendClipboard(ClipboardID id)
   if (m_timeClipboard[id] == 0 || clipboard.getTime() != m_timeClipboard[id]) {
     // marshall the data
     std::string data = clipboard.marshall();
+    if (data.size() <= 4) {
+      return;
+    }
+    if (!m_immediateClipboard && clipboard.open(0)) {
+      const bool hasFiles = clipboard.has(IClipboard::Format::Files);
+      clipboard.close();
+      if (hasFiles)
+        return; // old peers cannot restore file bundles
+    }
     if (data.size() > getMaximumClipboardReceiveSizeBytes()) {
-      LOG_WARN("not sending clipboard data, exceeds limit: %zu KB", m_maximumClipboardSize);
+      if (m_immediateClipboard && id == kClipboardClipboard && data.size() <= kMaximumLargeClipboardBytes) {
+        m_server->offerClipboard(id, std::move(data));
+        m_sentClipboard[id] = true;
+        m_timeClipboard[id] = clipboard.getTime();
+      } else {
+        LOG_WARN("not sending clipboard data, exceeds limit: %zu KB", m_maximumClipboardSize);
+      }
       return;
     }
 
@@ -476,7 +493,11 @@ bool Client::setupComputer(int16_t protocolMinor)
   // only 1.6 and later have a proxy: the clipboard, mouse wheel and key message formats
   // differ below that, and nothing older (synergy 1.4 and earlier) still needs supporting.
   // a version with no case is refused by the hello handler.
+  m_immediateClipboard = protocolMinor >= 9;
   switch (protocolMinor) {
+  case 9:
+    m_server = new ServerProxy1_8(this, m_stream, m_events);
+    break;
   case 6:
     m_server = new ServerProxy(this, m_stream, m_events);
     break;
@@ -646,23 +667,37 @@ void Client::handleShapeChanged()
 
 void Client::handleClipboardGrabbed(const Event &event)
 {
-  if (!m_enableClipboard || (m_maximumClipboardSize == 0)) {
+  if (!m_ready || !m_enableClipboard || (m_maximumClipboardSize == 0)) {
     return;
   }
 
   const auto *info = static_cast<const IComputer::ClipboardInfo *>(event.getData());
 
-  // grab ownership
-  m_server->onGrabClipboard(info->m_id);
+  if (info->m_id >= kClipboardEnd) {
+    return;
+  }
+
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+  if (m_immediateClipboard && info->m_id == kClipboardSelection)
+    return; // Windows and macOS have one native clipboard
+#endif
+
+  if (m_immediateClipboard)
+    m_server->localClipboardChanged(info->m_id);
+
+  // Legacy peers still require a preceding ownership announcement.
+  if (!m_immediateClipboard) {
+    m_server->onGrabClipboard(info->m_id);
+  }
 
   // we now own the clipboard and it has not been sent to the server
   m_ownClipboard[info->m_id] = true;
   m_sentClipboard[info->m_id] = false;
   m_timeClipboard[info->m_id] = 0;
 
-  // if we're not the active computer then send the clipboard now,
-  // otherwise we'll wait until we leave.
-  if (!m_active) {
+  // Protocol 1.9 publishes each completed local copy immediately.
+  // Older servers retain the original cursor-switch behavior.
+  if (m_immediateClipboard || !m_active) {
     sendClipboard(info->m_id);
   }
 }

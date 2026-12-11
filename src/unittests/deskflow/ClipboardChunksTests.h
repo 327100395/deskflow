@@ -22,6 +22,9 @@ private Q_SLOTS:
   void assembleRefusesExpectedSizeBeyondLimit();
   void assembleDiscardsOversizeTransferThenAcceptsNext();
   void assembleAcceptsStartDuringOversizeTransfer();
+  void approvedOfferRequiresExactTokenAndSize();
+  void offerDoesNotReceiveData();
+  void chunkIdentityMustMatch();
 
 private:
   Log m_log;

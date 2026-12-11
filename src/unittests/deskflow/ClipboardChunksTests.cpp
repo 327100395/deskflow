@@ -340,4 +340,61 @@ void ClipboardChunksTests::assembleAcceptsStartDuringOversizeTransfer()
   QCOMPARE(cached, std::string("WXYZ"));
 }
 
+void ClipboardChunksTests::offerDoesNotReceiveData()
+{
+  MemoryStream stream;
+  const auto token = kLargeClipboardTokenBit | 9;
+  stream.push(encodeClipboardMsg(0, token, ChunkType::DataOffer, "8"));
+  stream.push(encodeClipboardMsg(0, token, ChunkType::DataStart, "8"));
+  stream.push(encodeClipboardMsg(0, token, ChunkType::DataChunk, "ABCDEFGH"));
+  stream.push(encodeClipboardMsg(0, token, ChunkType::DataEnd, ""));
+  std::string cached;
+  ClipboardID id = kClipboardEnd;
+  uint32_t seq = 0;
+  ClipboardChunkAssemblyState state;
+  QCOMPARE(ClipboardChunk::assemble(&stream, cached, id, seq, state, 4, true), TransferState::Offered);
+  QCOMPARE(state.offeredBytes, size_t(8));
+  QVERIFY(cached.empty());
+  QCOMPARE(ClipboardChunk::assemble(&stream, cached, id, seq, state, 4, true), TransferState::Oversize);
+  QCOMPARE(ClipboardChunk::assemble(&stream, cached, id, seq, state, 4, true), TransferState::Oversize);
+  QCOMPARE(ClipboardChunk::assemble(&stream, cached, id, seq, state, 4, true), TransferState::Oversize);
+  QVERIFY(cached.empty());
+}
+
+void ClipboardChunksTests::approvedOfferRequiresExactTokenAndSize()
+{
+  MemoryStream stream;
+  const auto token = kLargeClipboardTokenBit | 7;
+  stream.push(encodeClipboardMsg(0, token + 1, ChunkType::DataStart, "8"));
+  stream.push(encodeClipboardMsg(0, token, ChunkType::DataStart, "9"));
+  stream.push(encodeClipboardMsg(0, token, ChunkType::DataStart, "8"));
+  stream.push(encodeClipboardMsg(0, token, ChunkType::DataChunk, "ABCDEFGH"));
+  stream.push(encodeClipboardMsg(0, token, ChunkType::DataEnd, ""));
+  std::string cached;
+  ClipboardID id = kClipboardEnd;
+  uint32_t seq = 0;
+  ClipboardChunkAssemblyState state;
+  const ClipboardReceiveApproval approval{0, token, 8};
+  QCOMPARE(ClipboardChunk::assemble(&stream, cached, id, seq, state, 4, true, &approval), TransferState::Oversize);
+  QCOMPARE(ClipboardChunk::assemble(&stream, cached, id, seq, state, 4, true, &approval), TransferState::Oversize);
+  QCOMPARE(ClipboardChunk::assemble(&stream, cached, id, seq, state, 4, true, &approval), TransferState::Started);
+  QCOMPARE(ClipboardChunk::assemble(&stream, cached, id, seq, state, 4, true, &approval), TransferState::InProgress);
+  QCOMPARE(ClipboardChunk::assemble(&stream, cached, id, seq, state, 4, true, &approval), TransferState::Finished);
+  QCOMPARE(cached, std::string("ABCDEFGH"));
+}
+
+void ClipboardChunksTests::chunkIdentityMustMatch()
+{
+  MemoryStream stream;
+  stream.push(encodeClipboardMsg(0, 2, ChunkType::DataStart, "4"));
+  stream.push(encodeClipboardMsg(1, 2, ChunkType::DataChunk, "ABCD"));
+  std::string cached;
+  ClipboardID id = kClipboardEnd;
+  uint32_t seq = 0;
+  ClipboardChunkAssemblyState state;
+  QCOMPARE(ClipboardChunk::assemble(&stream, cached, id, seq, state, 4), TransferState::Started);
+  QCOMPARE(ClipboardChunk::assemble(&stream, cached, id, seq, state, 4), TransferState::Error);
+  QVERIFY(cached.empty());
+}
+
 QTEST_MAIN(ClipboardChunksTests)

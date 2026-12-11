@@ -25,6 +25,7 @@ private Q_SLOTS:
   void unMarshalTextAndHtml();
   void equalClipboards();
   void failedSourceLeavesDestinationUnchanged();
+  void fileBundleRoundTrip();
 
 private:
   const std::string kTestString1 = "deskflow rocks";

@@ -25,8 +25,8 @@
 #include "server/ClientProxyUnknown.h"
 #include "server/PrimaryClient.h"
 
-#ifdef _WIN32
 #include <algorithm>
+#ifdef _WIN32
 #include <array>
 #endif
 #include <cmath>
@@ -65,6 +65,9 @@ Server::Server(ServerConfig &config, PrimaryClient *primaryClient, deskflow::Com
     }
     clipboard.m_clipboardData = clipboard.m_clipboard.marshall();
   }
+
+  m_largeClipboardTimer = m_events->newTimer(0.25, nullptr);
+  m_events->addHandler(EventTypes::Timer, m_largeClipboardTimer, [this](const auto &) { pollLargeClipboardOffer(); });
 
   // install event handlers
   m_events->addHandler(EventTypes::Timer, this, [this](const auto &) { handleSwitchWaitTimeout(); });
@@ -152,6 +155,9 @@ Server::Server(ServerConfig &config, PrimaryClient *primaryClient, deskflow::Com
 
 Server::~Server()
 {
+  m_events->removeHandler(EventTypes::Timer, m_largeClipboardTimer);
+  m_events->deleteTimer(m_largeClipboardTimer);
+  m_largeClipboard = {};
   // remove event handlers and timers
   using enum EventTypes;
   m_events->removeHandler(KeyStateKeyDown, m_inputFilter);
@@ -199,7 +205,7 @@ Server::~Server()
 
 size_t Server::getMaximumClipboardSizeBytes() const
 {
-  return m_maximumClipboardSize * 1024;
+  return m_enableClipboard ? m_maximumClipboardSize * 1024 : 0;
 }
 
 bool Server::setConfig(const ServerConfig &config)
@@ -465,7 +471,10 @@ void Server::switchComputer(BaseClientProxy *dst, int32_t x, int32_t y, bool for
     if (m_active == m_primaryClient && m_enableClipboard) {
       for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
         const ClipboardInfo &clipboard = m_clipboards[id];
-        if (clipboard.m_clipboardOwner == getName(m_primaryClient)) {
+        if (clipboard.m_clipboardOwner == getName(m_primaryClient) &&
+            !std::any_of(m_clients.begin(), m_clients.end(), [](const auto &entry) {
+              return entry.second->supportsImmediateClipboard();
+            })) {
           onClipboardChanged(m_primaryClient, id, clipboard.m_clipboardSeqNum);
         }
       }
@@ -496,7 +505,8 @@ void Server::switchComputer(BaseClientProxy *dst, int32_t x, int32_t y, bool for
       // send the clipboard data to new active computer
       for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
         // Hackity hackity hack
-        if (m_clipboards[id].m_clipboard.marshall().size() > (m_maximumClipboardSize * 1024)) {
+        if (m_clipboards[id].m_pendingLegacyGrab || m_clipboards[id].m_clipboardData.size() <= 4 ||
+            m_clipboards[id].m_clipboardData.size() > getMaximumClipboardSizeBytes()) {
           continue;
         }
         m_active->setClipboard(id, &m_clipboards[id].m_clipboard);
@@ -1173,44 +1183,36 @@ void Server::handleClipboardGrabbed(const Event &event, BaseClientProxy *grabber
   }
   const auto *info = static_cast<const IComputer::ClipboardInfo *>(event.getData());
 
-  // ignore grab if sequence number is old.  always allow primary
-  // computer to grab.
-  ClipboardInfo &clipboard = m_clipboards[info->m_id];
-  if (grabber != m_primaryClient && info->m_sequenceNumber < clipboard.m_clipboardSeqNum) {
-    LOG_DEBUG("ignored computer \"%s\" grab of clipboard %d", getName(grabber).c_str(), info->m_id);
+  if (!info || info->m_id >= kClipboardEnd) {
     return;
   }
 
-  // mark computer as owning clipboard
-  LOG_DEBUG(
-      "computer \"%s\" grabbed clipboard %d from \"%s\"", getName(grabber).c_str(), info->m_id,
-      clipboard.m_clipboardOwner.c_str()
-  );
+  ClipboardInfo &clipboard = m_clipboards[info->m_id];
+  if (grabber == m_primaryClient) {
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+    if (info->m_id == kClipboardSelection)
+      return;
+#endif
+    if (info->m_id == kClipboardClipboard)
+      cancelLargeClipboardOffer();
+    // A native copy on the server does not require a remote ownership grab.
+    onClipboardChanged(grabber, info->m_id, info->m_sequenceNumber);
+    return;
+  }
+
+  if (grabber->supportsImmediateClipboard()) {
+    // Version 1.9 clients publish only complete clipboard payloads.
+    return;
+  }
+
+  // Older clients name the owner before sending the actual contents (usually
+  // when the cursor leaves). Do not clear any destination clipboard here.
+  if (info->m_sequenceNumber < clipboard.m_clipboardSeqNum) {
+    return;
+  }
   clipboard.m_clipboardOwner = getName(grabber);
   clipboard.m_clipboardSeqNum = info->m_sequenceNumber;
-
-  // clear the clipboard data (since it's not known at this point)
-  if (clipboard.m_clipboard.open(0)) {
-    clipboard.m_clipboard.empty();
-    clipboard.m_clipboard.close();
-  }
-  clipboard.m_clipboardData = clipboard.m_clipboard.marshall();
-
-  // tell all other computers to take ownership of clipboard.  tell the
-  // grabber that it's clipboard isn't dirty.
-  for (auto index = m_clients.begin(); index != m_clients.end(); ++index) {
-    BaseClientProxy *client = index->second;
-    if (client == grabber) {
-      client->setClipboardDirty(info->m_id, false);
-    } else {
-      client->grabClipboard(info->m_id);
-    }
-  }
-
-  if (grabber == m_primaryClient && m_active != m_primaryClient) {
-    LOG_DEBUG("clipboard grabbed while active computer was changed, resending clipboard data");
-    onClipboardChanged(m_primaryClient, info->m_id, clipboard.m_clipboardSeqNum);
-  }
+  clipboard.m_pendingLegacyGrab = true;
 }
 
 void Server::handleClipboardChanged(const Event &event, BaseClientProxy *client)
@@ -1437,21 +1439,155 @@ void Server::handleLockCursorToComputerEvent(const Event &event)
   }
 }
 
+void Server::cancelLargeClipboardOffer()
+{
+  auto &offer = m_largeClipboard;
+  if (offer.source && offer.source != m_primaryClient && m_clientSet.contains(offer.source) && !offer.relayRequested)
+    offer.source->sendClipboardControl(offer.sourceOffer.id, offer.sourceOffer.token, ChunkType::DataDecline);
+  m_largeClipboard = {};
+}
+
+void Server::beginLargeClipboardOffer(
+    BaseClientProxy *source, ClipboardID id, uint32_t token, size_t bytes, std::string data
+)
+{
+  if (!m_enableClipboard || !m_maximumClipboardSize || id != kClipboardClipboard || !m_clientSet.contains(source) ||
+      bytes <= getMaximumClipboardSizeBytes() || bytes > kMaximumLargeClipboardBytes) {
+    if (source != m_primaryClient)
+      source->sendClipboardControl(id, token, ChunkType::DataDecline);
+    return;
+  }
+  cancelLargeClipboardOffer();
+  auto &offer = m_largeClipboard;
+  offer.source = source;
+  offer.sourceOffer = {id, token, bytes};
+  offer.relayToken = kLargeClipboardTokenBit | (++m_largeClipboardCounter & ~kLargeClipboardTokenBit);
+  offer.data = std::move(data);
+  offer.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+  for (const auto &[name, peer] : m_clients) {
+    if (peer == source)
+      continue;
+    if (peer == m_primaryClient) {
+      offer.targets.emplace(peer, 0);
+      offer.localConsent = deskflow::requestClipboardConsent(bytes);
+    } else if (peer->supportsImmediateClipboard()) {
+      offer.targets.emplace(peer, 0);
+      peer->sendClipboardControl(id, offer.relayToken, ChunkType::DataOffer, bytes);
+    }
+  }
+  if (offer.targets.empty())
+    cancelLargeClipboardOffer();
+}
+
+void Server::receiveClipboardData(BaseClientProxy *source, ClipboardID id, uint32_t seq)
+{
+  if (m_clientSet.contains(source))
+    onClipboardChanged(source, id, seq);
+}
+
+void Server::receiveClipboardOffer(BaseClientProxy *source, ClipboardID id, uint32_t token, size_t bytes)
+{
+  beginLargeClipboardOffer(source, id, token, bytes);
+}
+
+void Server::receiveClipboardDecision(BaseClientProxy *target, ClipboardID id, uint32_t token, bool accepted)
+{
+  auto &offer = m_largeClipboard;
+  if (!offer.source || offer.sourceOffer.id != id || offer.relayToken != token ||
+      std::chrono::steady_clock::now() >= offer.deadline)
+    return;
+  const auto it = offer.targets.find(target);
+  if (it != offer.targets.end() && (it->second == 0 || (it->second == 1 && !accepted))) {
+    it->second = accepted ? 1 : -1;
+    pollLargeClipboardOffer();
+  }
+}
+
+ClipboardReceiveApproval Server::largeClipboardApproval(const BaseClientProxy *source) const
+{
+  const auto &offer = m_largeClipboard;
+  if (m_enableClipboard && m_maximumClipboardSize && offer.source == source && offer.relayRequested &&
+      offer.data.empty() && std::chrono::steady_clock::now() < offer.deadline)
+    return offer.sourceOffer;
+  return {};
+}
+
+void Server::receiveApprovedClipboard(BaseClientProxy *source, ClipboardID id, uint32_t token, std::string data)
+{
+  const auto approval = largeClipboardApproval(source);
+  if (approval.bytes && approval.id == id && approval.token == token && approval.bytes == data.size() &&
+      IClipboard::validMarshalledData(data)) {
+    m_largeClipboard.data = std::move(data);
+    pollLargeClipboardOffer();
+  }
+}
+
+void Server::pollLargeClipboardOffer()
+{
+  auto &offer = m_largeClipboard;
+  if (!offer.source)
+    return;
+  const auto now = std::chrono::steady_clock::now();
+  if (!m_enableClipboard || !m_maximumClipboardSize || !m_clientSet.contains(offer.source) || now >= offer.deadline) {
+    cancelLargeClipboardOffer();
+    return;
+  }
+  if (offer.localConsent) {
+    const int decision = offer.localConsent->decision.load();
+    if (decision) {
+      offer.targets[m_primaryClient] = decision == 1 ? 1 : -1;
+      offer.localConsent.reset();
+    }
+  }
+  bool pending = false, accepted = false;
+  for (auto &[peer, state] : offer.targets) {
+    if (!m_clientSet.contains(peer)) {
+      state = -1;
+      continue;
+    }
+    if (state == 0) {
+      pending = true;
+    } else if (state == 1) {
+      accepted = true;
+      if (!offer.data.empty()) {
+        if (peer == m_primaryClient) {
+          Clipboard clipboard;
+          clipboard.unmarshall(offer.data, 0);
+          peer->setClipboardDirty(offer.sourceOffer.id, true);
+          peer->setClipboard(offer.sourceOffer.id, &clipboard);
+        } else {
+          peer->sendApprovedClipboard(offer.sourceOffer.id, offer.relayToken, offer.data);
+        }
+        state = 2;
+      }
+    }
+  }
+  if (accepted && offer.data.empty() && !offer.relayRequested) {
+    offer.relayRequested = true;
+    offer.deadline = now + std::chrono::minutes(5);
+    offer.source->sendClipboardControl(offer.sourceOffer.id, offer.sourceOffer.token, ChunkType::DataAccept);
+  }
+  if (!pending && (!accepted || !offer.data.empty()))
+    cancelLargeClipboardOffer();
+}
+
 void Server::onClipboardChanged(const BaseClientProxy *sender, ClipboardID id, uint32_t seqNum)
 {
-  ClipboardInfo &clipboard = m_clipboards[id];
-
-  // ignore update if sequence number is old
-  if (seqNum < clipboard.m_clipboardSeqNum) {
-    LOG_INFO("ignored computer \"%s\" update of clipboard %d (mis-sequenced)", getName(sender).c_str(), id);
+  if (!m_enableClipboard || !m_maximumClipboardSize || id >= kClipboardEnd) {
     return;
   }
 
-  // An update may arrive after the original owner disconnected or a newer grab.
-  const auto owner = m_clients.find(clipboard.m_clipboardOwner);
-  if (owner == m_clients.end() || owner->second != sender) {
-    LOG_DEBUG("ignoring clipboard update from a computer that is no longer the owner");
-    return;
+  ClipboardInfo &clipboard = m_clipboards[id];
+  const bool immediate = sender == m_primaryClient || sender->supportsImmediateClipboard();
+  if (!immediate) {
+    // Legacy ownership and cursor sequence numbers remain part of the old
+    // protocol. A newer fully received copy invalidates any pending old grab.
+    const auto owner = m_clients.find(clipboard.m_clipboardOwner);
+    if (!clipboard.m_pendingLegacyGrab || seqNum < clipboard.m_clipboardSeqNum || owner == m_clients.end() ||
+        owner->second != sender) {
+      LOG_DEBUG("ignoring clipboard update without a current legacy grab");
+      return;
+    }
   }
 
   // Avoid replacing the cached clipboard with a failed or oversized native read.
@@ -1462,32 +1598,55 @@ void Server::onClipboardChanged(const BaseClientProxy *sender, ClipboardID id, u
   }
 
   std::string data = candidate.marshall();
-  if (data.size() > m_maximumClipboardSize * 1024) {
-    LOG_WARN("not sending clipboard data, exceeds limit: %i KB", m_maximumClipboardSize);
+  if (data.size() > getMaximumClipboardSizeBytes()) {
+    if (sender == m_primaryClient && id == kClipboardClipboard && data.size() <= kMaximumLargeClipboardBytes) {
+      const auto bytes = data.size();
+      beginLargeClipboardOffer(m_primaryClient, id, 0, bytes, std::move(data));
+    } else {
+      LOG_WARN("not sending clipboard data, exceeds limit: %zu KB", m_maximumClipboardSize);
+    }
     return;
   }
 
-  // ignore if data hasn't changed
-  if (data == clipboard.m_clipboardData) {
-    LOG_DEBUG("ignored computer \"%s\" update of clipboard %d (unchanged)", clipboard.m_clipboardOwner.c_str(), id);
+  // An empty/unsupported native read cannot erase the existing shared
+  // clipboard. Invalid or unsupported native reads are ignored.
+  if (data.size() <= 4) {
     return;
   }
 
-  // got new data
-  if (!Clipboard::copy(&clipboard.m_clipboard, &candidate)) {
+  candidate.open(0);
+  const bool hasFiles = candidate.has(IClipboard::Format::Files);
+  candidate.close();
+  const bool changed = data != clipboard.m_clipboardData;
+  if (!changed && !clipboard.m_pendingLegacyGrab && clipboard.m_clipboardOwner == getName(sender)) {
     return;
   }
+  if (changed && !Clipboard::copy(&clipboard.m_clipboard, &candidate)) {
+    return;
+  }
+  if (id == kClipboardClipboard)
+    cancelLargeClipboardOffer();
+  clipboard.m_clipboardOwner = getName(sender);
+  clipboard.m_clipboardSeqNum = immediate ? m_seqNum : seqNum;
+  clipboard.m_pendingLegacyGrab = false;
+  clipboard.m_clipboardData = std::move(data);
   LOG_INFO("computer \"%s\" updated clipboard %d", clipboard.m_clipboardOwner.c_str(), id);
-  clipboard.m_clipboardData = data;
 
-  // tell all clients except the sender that the clipboard is dirty
-  for (ClientList::const_iterator index = m_clients.begin(); index != m_clients.end(); ++index) {
-    BaseClientProxy *client = index->second;
-    client->setClipboardDirty(id, client != sender);
+  // Immediately publish to every connected configured computer, not just the
+  // one with keyboard/mouse focus. Never write the originating clipboard.
+  for (const auto &[name, client] : m_clients) {
+    if (client == sender) {
+      client->setClipboardDirty(id, false);
+      continue;
+    }
+    if (hasFiles && client != m_primaryClient && !client->supportsImmediateClipboard()) {
+      client->setClipboardDirty(id, false);
+      continue;
+    }
+    // Even an identical copy can need delivery to a newly connected peer.
+    client->setClipboardDirty(id, true);
+    client->setClipboard(id, &clipboard.m_clipboard);
   }
-
-  // send the new clipboard to the active computer
-  m_active->setClipboard(id, &clipboard.m_clipboard);
 }
 
 void Server::onScreensaver(bool activated)
@@ -1945,6 +2104,9 @@ bool Server::removeClient(BaseClientProxy *client)
   m_events->removeHandler(ClipboardGrabbed, client->getEventTarget());
   m_events->removeHandler(ClipboardChanged, client->getEventTarget());
 
+  if (m_largeClipboard.source == client)
+    cancelLargeClipboardOffer();
+  m_largeClipboard.targets.erase(client);
   // remove from list
   m_clients.erase(getName(client));
   m_clientSet.erase(i);

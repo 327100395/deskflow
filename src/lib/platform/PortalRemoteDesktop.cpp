@@ -146,7 +146,8 @@ void PortalRemoteDesktop::handleSessionStarted(GObject *object, GAsyncResult *re
   }
 
   // Socket ownership is transferred to the EiComputer
-  m_events->addEvent(Event(EventTypes::EIConnected, m_computer->getEventTarget(), EiComputer::EiConnectInfo::alloc(fd))
+  m_events->addEvent(
+      Event(EventTypes::EIConnected, m_computer->getEventTarget(), EiComputer::EiConnectInfo::alloc(fd))
   );
 }
 
@@ -261,7 +262,7 @@ void PortalRemoteDesktop::handleSelectionOwnerChanged(XdpSession *session, char 
     return;
   }
 
-  const qint64 maxBytes = static_cast<qint64>(m_computer->maximumClipboardSize()) * 1024;
+  const qint64 maxBytes = m_computer->maximumClipboardSize() ? 128LL * 1024 * 1024 : 0;
   if (PortalClipboard::readSelectionIntoCache(m_computer->getClipboardCache(), session, mimeTypes, maxBytes))
     m_computer->sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardClipboard);
 #else

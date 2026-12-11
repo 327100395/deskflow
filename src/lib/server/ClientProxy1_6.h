@@ -23,6 +23,8 @@ public:
 
   void setClipboard(ClipboardID id, const IClipboard *clipboard) override;
   bool recvClipboard() override;
+  void sendClipboardControl(ClipboardID id, uint32_t token, uint8_t mark, size_t bytes = 0) override;
+  void sendApprovedClipboard(ClipboardID id, uint32_t token, const std::string &data) override;
 
 private:
   IEventQueue *m_events;

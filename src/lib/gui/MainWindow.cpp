@@ -38,6 +38,7 @@
 #include <QFileDialog>
 #include <QLocalServer>
 #include <QLocalSocket>
+#include <QLocale>
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
@@ -48,6 +49,7 @@
 #include <QRegularExpressionValidator>
 #include <QScreen>
 #include <QScrollBar>
+#include <QTimer>
 
 #include <memory>
 
@@ -278,6 +280,27 @@ void MainWindow::connectSlots()
   connect(&m_coreProcess, &CoreProcess::retryIn, this, &MainWindow::updateTimeoutDelay);
   connect(&m_coreProcess, &CoreProcess::peerFingerprint, this, &MainWindow::handlePeerFingerprint);
   connect(&m_coreProcess, &CoreProcess::missingKeyboardLayouts, this, &MainWindow::handleMissingKeyboardLayouts);
+  connect(&m_coreProcess, &CoreProcess::clipboardOffer, this, [this](const QString &token, qulonglong bytes) {
+    const auto size = QLocale().formattedDataSize(static_cast<qint64>(bytes));
+    m_trayIcon->showMessage(
+        tr("Clipboard transfer"), tr("A clipboard of %1 exceeds the automatic-sync limit.").arg(size)
+    );
+    auto *box = new QMessageBox(
+        QMessageBox::Question, tr("Receive clipboard?"),
+        tr("An authorised Deskflow computer offers %1 of clipboard data. Receive it and replace this clipboard?")
+            .arg(size),
+        QMessageBox::Yes | QMessageBox::No, this
+    );
+    box->setTextFormat(Qt::PlainText);
+    box->setDefaultButton(QMessageBox::No);
+    box->setWindowFlag(Qt::WindowStaysOnTopHint);
+    box->setAttribute(Qt::WA_DeleteOnClose);
+    connect(box, &QMessageBox::finished, this, [this, token](int result) {
+      m_coreProcess.clipboardDecision(token, result == QMessageBox::Yes);
+    });
+    QTimer::singleShot(60000, box, &QMessageBox::reject);
+    box->show();
+  });
 
   if (Settings::value(Settings::Gui::AutoStartCore).toBool()) {
     connect(ui->btnToggleCore, &QPushButton::clicked, m_actionStopCore, &QAction::trigger, Qt::UniqueConnection);
@@ -775,6 +798,10 @@ void MainWindow::handleLogLine(const QString &line)
     const auto total = match.captured(3).toULongLong(&totalOk);
     if (percentOk && receivedOk && totalOk) {
       m_statusBar->setClipboardReceiveProgress(percent, received, total);
+      m_trayIcon->setToolTip(tr("Clipboard transfer: %1% (%2 / %3 bytes)").arg(percent).arg(received).arg(total));
+      if (percent == 100) {
+        m_trayIcon->showMessage(tr("Clipboard transfer"), tr("All %1 bytes received.").arg(total));
+      }
     }
   }
 }

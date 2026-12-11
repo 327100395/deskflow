@@ -51,6 +51,7 @@ public:
     Text,        //!< Text format, UTF-8, newline is LF
     HTML,        //!< HTML format, HTML fragment, UTF-8, newline is LF
     Bitmap,      //!< Bitmap format, BMP 24/32bpp, BI_RGB
+    Files,       //!< Portable regular-file bundle, names and actual bytes
     TotalFormats //!< The number of clipboard formats supported
   };
 
@@ -125,6 +126,9 @@ public:
   unmarshalled to restore the clipboard and return the buffer.
   */
   static std::string marshall(const IClipboard *clipboard);
+
+  // Check the full wire payload before replacing any clipboard.
+  static bool validMarshalledData(std::string_view data);
 
   //! Unmarshall clipboard data
   /*!

@@ -235,6 +235,7 @@ private:
   int m_xkbEventBase;
 
   bool m_xi2detected = false;
+  int m_xfixesEventBase = -1;
 
   // XRandR extension stuff
   bool m_xrandr = false;

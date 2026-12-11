@@ -46,12 +46,21 @@ ServerProxy::ServerProxy(Client *client, deskflow::IStream *stream, IEventQueue 
     ClipboardChunk::send(m_stream, e.getDataObject());
   });
 
+  if (m_client->supportsClipboardOffers()) {
+    m_clipboardOfferTimer = m_events->newTimer(0.25, nullptr);
+    m_events->addHandler(EventTypes::Timer, m_clipboardOfferTimer, [this](const auto &) { pollClipboardOffers(); });
+  }
+
   // send heartbeat
   setKeepAliveRate(kKeepAliveRate);
 }
 
 ServerProxy::~ServerProxy()
 {
+  if (m_clipboardOfferTimer) {
+    m_events->removeHandler(EventTypes::Timer, m_clipboardOfferTimer);
+    m_events->deleteTimer(m_clipboardOfferTimer);
+  }
   setKeepAliveRate(-1.0);
   m_events->removeHandler(EventTypes::StreamInputReady, m_stream->getEventTarget());
   m_events->removeHandler(EventTypes::ClipboardSending, this);
@@ -367,7 +376,73 @@ void ServerProxy::onClipboardChanged(ClipboardID id, const IClipboard *clipboard
   std::string data = IClipboard::marshall(clipboard);
   LOG_DEBUG("sending clipboard %d seqnum=%d", id, m_seqNum);
 
-  StreamChunker::sendClipboard(data, data.size(), id, m_seqNum, m_events, this);
+  if (m_client->supportsClipboardOffers()) {
+    m_outgoingClipboard.clear();
+    m_outgoingOffer = {};
+  }
+  const auto sequence = m_client->supportsClipboardOffers() ? (m_seqNum & ~kLargeClipboardTokenBit) : m_seqNum;
+  StreamChunker::sendClipboard(data, data.size(), id, sequence, m_events, this);
+}
+
+void ServerProxy::queueClipboardControl(ClipboardID id, uint32_t token, uint8_t mark, size_t bytes)
+{
+  m_events->addEvent(Event(EventTypes::ClipboardSending, this, ClipboardChunk::control(id, token, mark, bytes)));
+}
+
+void ServerProxy::localClipboardChanged(ClipboardID id)
+{
+  if (id == m_outgoingOffer.id) {
+    m_outgoingOffer = {};
+    m_outgoingClipboard.clear();
+  }
+  if (id == m_incomingOffer.id && m_incomingOffer.bytes) {
+    queueClipboardControl(id, m_incomingOffer.token, ChunkType::DataDecline);
+    m_incomingOffer = {};
+    m_incomingApproved = false;
+    m_consent.reset();
+  }
+}
+
+void ServerProxy::offerClipboard(ClipboardID id, std::string data)
+{
+  if (!m_client->supportsClipboardOffers() || !m_client->canReceiveClipboardOffers() ||
+      data.size() > kMaximumLargeClipboardBytes || data.empty())
+    return;
+  const auto token = kLargeClipboardTokenBit | (++m_offerCounter & ~kLargeClipboardTokenBit);
+  m_outgoingOffer = {id, token, data.size()};
+  m_outgoingClipboard = std::move(data);
+  m_outgoingDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+  queueClipboardControl(id, token, ChunkType::DataOffer, m_outgoingOffer.bytes);
+}
+
+void ServerProxy::pollClipboardOffers()
+{
+  const auto now = std::chrono::steady_clock::now();
+  if (!m_client->canReceiveClipboardOffers() || now >= m_outgoingDeadline) {
+    m_outgoingOffer = {};
+    m_outgoingClipboard.clear();
+  }
+  if (m_incomingOffer.bytes && (!m_client->canReceiveClipboardOffers() || now >= m_incomingDeadline)) {
+    if (!m_incomingApproved)
+      queueClipboardControl(m_incomingOffer.id, m_incomingOffer.token, ChunkType::DataDecline);
+    m_incomingOffer = {};
+    m_incomingApproved = false;
+    m_consent.reset();
+  }
+  if (m_consent) {
+    const int decision = m_consent->decision.load();
+    if (decision) {
+      m_incomingApproved = decision == 1 && m_client->canReceiveClipboardOffers();
+      queueClipboardControl(
+          m_incomingOffer.id, m_incomingOffer.token, m_incomingApproved ? ChunkType::DataAccept : ChunkType::DataDecline
+      );
+      m_consent.reset();
+      if (m_incomingApproved)
+        m_incomingDeadline = now + std::chrono::minutes(5);
+      else
+        m_incomingOffer = {};
+    }
+  }
 }
 
 void ServerProxy::flushCompressedMouse()
@@ -535,8 +610,32 @@ void ServerProxy::setClipboard()
   uint32_t seq;
 
   auto r = ClipboardChunk::assemble(
-      m_stream, m_clipboardDataCached, id, seq, m_clipboardChunkState, m_client->getMaximumClipboardReceiveSizeBytes()
+      m_stream, m_clipboardDataCached, id, seq, m_clipboardChunkState, m_client->getMaximumClipboardReceiveSizeBytes(),
+      m_client->supportsClipboardOffers(),
+      m_incomingApproved && m_client->canReceiveClipboardOffers() ? &m_incomingOffer : nullptr
   );
+
+  if (r == TransferState::Offered) {
+    if (!m_client->canReceiveClipboardOffers()) {
+      queueClipboardControl(id, seq, ChunkType::DataDecline);
+      return;
+    }
+    m_incomingOffer = {id, seq, m_clipboardChunkState.offeredBytes};
+    m_incomingApproved = false;
+    m_incomingDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    m_consent = deskflow::requestClipboardConsent(m_incomingOffer.bytes);
+    return;
+  }
+  if (r == TransferState::Accepted || r == TransferState::Declined) {
+    if (id == m_outgoingOffer.id && seq == m_outgoingOffer.token && !m_outgoingClipboard.empty()) {
+      if (r == TransferState::Accepted && m_client->canReceiveClipboardOffers() &&
+          std::chrono::steady_clock::now() < m_outgoingDeadline)
+        StreamChunker::sendClipboard(m_outgoingClipboard, m_outgoingClipboard.size(), id, seq, m_events, this);
+      m_outgoingClipboard.clear();
+      m_outgoingOffer = {};
+    }
+    return;
+  }
 
   if (r == TransferState::Started) {
     size_t size = ClipboardChunk::getExpectedSize(m_clipboardChunkState);
@@ -544,10 +643,30 @@ void ServerProxy::setClipboard()
   } else if (r == TransferState::Finished) {
     LOG_DEBUG("received clipboard %d size=%zu", id, m_clipboardDataCached.size());
 
+    if (!IClipboard::validMarshalledData(m_clipboardDataCached)) {
+      requestDisconnect("invalid clipboard payload");
+      return;
+    }
+    if (m_client->supportsClipboardOffers() && (seq & kLargeClipboardTokenBit)) {
+      if (!m_incomingApproved || id != m_incomingOffer.id || seq != m_incomingOffer.token ||
+          m_clipboardDataCached.size() != m_incomingOffer.bytes || !m_client->canReceiveClipboardOffers()) {
+        m_clipboardDataCached.clear();
+        return;
+      }
+      m_incomingApproved = false;
+      m_incomingOffer = {};
+    }
+    if (!(m_client->supportsClipboardOffers() && (seq & kLargeClipboardTokenBit)) && m_incomingOffer.bytes &&
+        m_incomingOffer.id == id) {
+      m_incomingOffer = {};
+      m_incomingApproved = false;
+      m_consent.reset();
+    }
     // forward
     Clipboard clipboard;
     clipboard.unmarshall(m_clipboardDataCached, 0);
-    m_client->setClipboard(id, &clipboard);
+    if (m_client->canReceiveClipboardOffers() && clipboard.marshall().size() > 4)
+      m_client->setClipboard(id, &clipboard);
     m_clipboardDataCached.clear();
     m_clipboardDataCached.shrink_to_fit();
 

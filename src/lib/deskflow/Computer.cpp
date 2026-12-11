@@ -8,6 +8,8 @@
 #include "deskflow/Computer.h"
 #include "base/IEventQueue.h"
 #include "base/Log.h"
+#include "deskflow/FileClipboardBundle.h"
+#include "deskflow/IClipboard.h"
 #include "deskflow/IPlatformComputer.h"
 
 #include <QProcess>
@@ -206,6 +208,15 @@ void Computer::warpCursor(int32_t x, int32_t y)
 
 void Computer::setClipboard(ClipboardID id, const IClipboard *clipboard)
 {
+  if (clipboard && clipboard->open(0)) {
+    const bool hasFiles = clipboard->has(IClipboard::Format::Files);
+    const auto bundle = hasFiles ? clipboard->get(IClipboard::Format::Files) : std::string{};
+    clipboard->close();
+    if (hasFiles && fileclipboard::materialize(bundle).isEmpty()) {
+      LOG_WARN("unable to stage clipboard files; preserving previous clipboard");
+      return;
+    }
+  }
   m_computer->setClipboard(id, clipboard);
 }
 

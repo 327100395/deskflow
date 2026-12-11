@@ -148,6 +148,12 @@ macro(configure_xorg_libs)
   check_library_exists("Xinerama" XineramaQueryExtension "" HAVE_Xinerama)
   check_library_exists("Xi" XISelectEvents "" HAVE_Xi)
   check_library_exists("Xrandr" XRRQueryExtension "" HAVE_Xrandr)
+  check_include_files("X11/Xlib.h;X11/extensions/Xfixes.h" HAVE_XFIXES_HEADER)
+  check_library_exists("Xfixes" XFixesSelectSelectionInput "" HAVE_Xfixes)
+  if(HAVE_XFIXES_HEADER AND HAVE_Xfixes)
+    set(HAVE_XFIXES 1)
+    list(APPEND libs Xfixes)
+  endif()
 
   if(HAVE_ICE)
 

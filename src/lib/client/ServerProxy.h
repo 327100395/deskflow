@@ -10,8 +10,10 @@
 
 #include "common/Enums.h"
 #include "deskflow/ClipboardChunk.h"
+#include "deskflow/ClipboardConsent.h"
 #include "deskflow/ClipboardTypes.h"
 #include "deskflow/KeyTypes.h"
+#include <chrono>
 
 class Client;
 class ClientInfo;
@@ -50,6 +52,8 @@ public:
   void onInfoChanged();
   bool onGrabClipboard(ClipboardID);
   void onClipboardChanged(ClipboardID, const IClipboard *);
+  void offerClipboard(ClipboardID id, std::string data);
+  void localClipboardChanged(ClipboardID id);
 
   //@}
 
@@ -95,6 +99,8 @@ private:
   void enter();
   void leave();
   void setClipboard();
+  void pollClipboardOffers();
+  void queueClipboardControl(ClipboardID id, uint32_t token, uint8_t mark, size_t bytes = 0);
   void grabClipboard();
   void keyUp();
   void mouseDown();
@@ -134,4 +140,12 @@ private:
   IEventQueue *m_events = nullptr;
   std::string m_clipboardDataCached;
   ClipboardChunkAssemblyState m_clipboardChunkState;
+  uint32_t m_offerCounter = 0;
+  ClipboardReceiveApproval m_outgoingOffer;
+  std::string m_outgoingClipboard;
+  ClipboardReceiveApproval m_incomingOffer;
+  std::shared_ptr<deskflow::ClipboardConsent> m_consent;
+  bool m_incomingApproved = false;
+  std::chrono::steady_clock::time_point m_outgoingDeadline{}, m_incomingDeadline{};
+  EventQueueTimer *m_clipboardOfferTimer = nullptr;
 };

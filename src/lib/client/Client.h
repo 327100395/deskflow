@@ -162,6 +162,14 @@ public:
     return m_resolvedAddressesCount;
   }
   size_t getMaximumClipboardReceiveSizeBytes() const;
+  bool supportsClipboardOffers() const
+  {
+    return m_immediateClipboard;
+  }
+  bool canReceiveClipboardOffers() const
+  {
+    return m_ready && m_enableClipboard && m_maximumClipboardSize != 0;
+  }
 
   //@}
 
@@ -238,6 +246,7 @@ private:
   IEventQueue *m_events = nullptr;
   bool m_useSecureNetwork = false;
   bool m_enableClipboard = true;
+  bool m_immediateClipboard = false;
   bool m_relativeMouseMoves = false;
   bool m_hasRelativeRestorePosition = false;
   int32_t m_relativeRestoreX = 0;

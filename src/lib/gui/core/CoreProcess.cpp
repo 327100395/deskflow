@@ -624,6 +624,12 @@ void CoreProcess::setProcessState(ProcessState state)
   Q_EMIT processStateChanged(state);
 }
 
+void CoreProcess::clipboardDecision(const QString &token, bool accepted)
+{
+  if (m_coreIpcClient && m_coreIpcClient->isConnected())
+    m_coreIpcClient->sendClipboardDecision(token, accepted);
+}
+
 void CoreProcess::onCoreIpcMessageReceived(const QString &command, const QString &args)
 {
   if (command == "connectionState") {
@@ -660,6 +666,14 @@ void CoreProcess::onCoreIpcMessageReceived(const QString &command, const QString
     Q_EMIT retryIn(args.toInt());
   } else if (command == "peerFingerprint") {
     Q_EMIT peerFingerprint(args);
+  } else if (command == "clipboardOffer") {
+    const auto fields = args.split(',');
+    bool ok = false;
+    if (fields.size() == 2) {
+      const auto bytes = fields.at(1).toULongLong(&ok);
+      if (ok && bytes)
+        Q_EMIT clipboardOffer(fields.at(0), bytes);
+    }
   } else if (command == "missingKeyboardLayouts") {
     Q_EMIT missingKeyboardLayouts(args);
   }

@@ -8,6 +8,7 @@
 #include "deskflow/IClipboard.h"
 
 #include "base/Log.h"
+#include "deskflow/FileClipboardBundle.h"
 
 #include <assert.h>
 #include <vector>
@@ -15,6 +16,34 @@
 //
 // IClipboard
 //
+
+bool IClipboard::validMarshalledData(std::string_view data)
+{
+  if (data.size() < 4)
+    return false;
+  const auto count = readUInt32(data.data());
+  data.remove_prefix(4);
+  if (count > 256)
+    return false;
+  bool seen[static_cast<int>(Format::TotalFormats)]{};
+  for (uint32_t i = 0; i < count; ++i) {
+    if (data.size() < 8)
+      return false;
+    const auto format = readUInt32(data.data());
+    const auto size = readUInt32(data.data() + 4);
+    data.remove_prefix(8);
+    if (size > data.size())
+      return false;
+    if (format < static_cast<uint32_t>(Format::TotalFormats)) {
+      if (seen[format] ||
+          (format == static_cast<uint32_t>(Format::Files) && !deskflow::fileclipboard::valid(data.substr(0, size))))
+        return false;
+      seen[format] = true;
+    }
+    data.remove_prefix(size);
+  }
+  return data.empty();
+}
 
 void IClipboard::unmarshall(IClipboard *clipboard, const std::string_view &data, Time time)
 {
@@ -94,8 +123,12 @@ std::string IClipboard::marshall(const IClipboard *clipboard)
     uint32_t numFormats = 0;
     for (uint32_t format = 0; format != totalClipboardFormats; ++format) {
       if (clipboard->has(static_cast<IClipboard::Format>(format))) {
-        ++numFormats;
         formatData[format] = clipboard->get(static_cast<IClipboard::Format>(format));
+        if (static_cast<Format>(format) == Format::Files && !deskflow::fileclipboard::valid(formatData[format])) {
+          clipboard->close();
+          return {};
+        }
+        ++numFormats;
         size += 4 + 4 + (uint32_t)formatData[format].size();
       }
     }

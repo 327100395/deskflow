@@ -7,6 +7,7 @@
 #include "platform/PortalClipboard.h"
 
 #include "base/Log.h"
+#include "deskflow/FileClipboardBundle.h"
 #include "platform/EiClipboard.h"
 
 #include <cstring>
@@ -105,6 +106,8 @@ QByteArray PortalClipboard::encodeFormat(IClipboard::Format format, const QByteA
   if (data.isEmpty())
     return {};
 
+  if (format == IClipboard::Format::Files)
+    return fileclipboard::urisFromPaths(fileclipboard::materialize(std::string_view(data.constData(), data.size())));
   if (format == IClipboard::Format::Bitmap) {
     const auto bmpFile = dibToBmp(data);
     if (bmpFile.isEmpty()) {
@@ -136,6 +139,8 @@ QByteArray PortalClipboard::decodeFormat(IClipboard::Format format, const QByteA
   if (bytes.isEmpty())
     return {};
 
+  if (format == IClipboard::Format::Files)
+    return QByteArray::fromStdString(fileclipboard::pack(fileclipboard::pathsFromUris(bytes)));
   if (format == IClipboard::Format::Bitmap) {
     QImage image;
     if (!image.loadFromData(bytes, "PNG")) {
@@ -171,19 +176,24 @@ QByteArray PortalClipboard::readSelectionBytes(XdpSession *session, const char *
     return {};
   }
 
+  if (maxBytes <= 0)
+    return {};
   QByteArray contents;
   contents.reserve(std::min<qint64>(maxBytes, kChunkBytes));
-  while (contents.size() < maxBytes) {
+  while (contents.size() <= maxBytes) {
     pollfd pfd{fd, POLLIN, 0};
     if (poll(&pfd, 1, kReadTimeoutMs) <= 0)
+      return {};
+    const auto chunk = pipe.read(std::min<qint64>(kChunkBytes, maxBytes + 1 - contents.size()));
+    if (chunk.isEmpty()) {
+      if (!(pfd.revents & POLLHUP) && !pipe.atEnd())
+        return {};
       break;
-
-    const auto chunk = pipe.read(std::min<qint64>(kChunkBytes, maxBytes - contents.size()));
-    if (chunk.isEmpty())
-      break;
-
+    }
     contents.append(chunk);
   }
+  if (contents.size() > maxBytes)
+    return {};
   return contents;
 }
 
@@ -307,8 +317,11 @@ bool PortalClipboard::readSelectionIntoCache(
     }
 
     auto data = decodeFormat(entry.format, bytes);
-    if (data.isEmpty())
+    if (data.isEmpty()) {
+      if (entry.format == IClipboard::Format::Files)
+        return false;
       continue;
+    }
 
     reads.append({entry.format, std::move(data)});
     seen.insert(entry.format);

@@ -11,6 +11,7 @@
 #include "platform/XWindowsClipboard.h"
 
 #include "base/Stopwatch.h"
+#include "deskflow/FileClipboardBundle.h"
 #include "platform/XWindowsClipboardBMPConverter.h"
 #include "platform/XWindowsClipboardHTMLConverter.h"
 #include "platform/XWindowsClipboardTextConverter.h"
@@ -27,6 +28,39 @@
 #endif
 
 #include <vector>
+
+namespace {
+class FileUriConverter final : public IXWindowsClipboardConverter
+{
+public:
+  explicit FileUriConverter(Display *display) : m_atom(XInternAtom(display, "text/uri-list", False))
+  {
+  }
+  IClipboard::Format getFormat() const override
+  {
+    return IClipboard::Format::Files;
+  }
+  Atom getAtom() const override
+  {
+    return m_atom;
+  }
+  int getDataSize() const override
+  {
+    return 8;
+  }
+  std::string fromIClipboard(const std::string &data) const override
+  {
+    return deskflow::fileclipboard::urisFromPaths(deskflow::fileclipboard::materialize(data)).toStdString();
+  }
+  std::string toIClipboard(const std::string &data) const override
+  {
+    return deskflow::fileclipboard::pack(deskflow::fileclipboard::pathsFromUris(QByteArray::fromStdString(data)));
+  }
+
+private:
+  Atom m_atom;
+};
+} // namespace
 
 //
 // XWindowsClipboard
@@ -60,6 +94,8 @@ XWindowsClipboard::XWindowsClipboard(Display *display, Window window, ClipboardI
   }
 
   // add converters, most desired first
+  if (id == kClipboardClipboard)
+    m_converters.push_back(new FileUriConverter(m_display));
   m_converters.push_back(new XWindowsClipboardHTMLConverter(m_display, "text/html"));
   m_converters.push_back(new XWindowsClipboardHTMLConverter(m_display, "application/x-moz-nativehtml"));
   m_converters.push_back(new XWindowsClipboardBMPConverter(m_display));

@@ -259,7 +259,7 @@ void PortalInputCapture::claimClipboardOwnership([[maybe_unused]] XdpSession *se
 void PortalInputCapture::readClipboardSelection(XdpSession *session) const
 {
 #ifdef HAVE_LIBPORTAL_CLIPBOARD
-  const qint64 maxBytes = static_cast<qint64>(m_computer->maximumClipboardSize()) * 1024;
+  const qint64 maxBytes = m_computer->maximumClipboardSize() ? 128LL * 1024 * 1024 : 0;
   LOG_DEBUG("clipboard read cap: %lld bytes", static_cast<long long>(maxBytes));
 
   const char **mimeTypes = xdp_session_get_selection_mime_types(session);
@@ -323,7 +323,8 @@ void PortalInputCapture::setupSession(XdpInputCaptureSession *session)
   }
 
   // Socket ownership is transferred to the EiComputer
-  m_events->addEvent(Event(EventTypes::EIConnected, m_computer->getEventTarget(), EiComputer::EiConnectInfo::alloc(fd))
+  m_events->addEvent(
+      Event(EventTypes::EIConnected, m_computer->getEventTarget(), EiComputer::EiConnectInfo::alloc(fd))
   );
 
   using enum Signal;

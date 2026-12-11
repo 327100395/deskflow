@@ -48,16 +48,38 @@ void ClientProxy1_6::setClipboard(ClipboardID id, const IClipboard *clipboard)
   }
 }
 
+void ClientProxy1_6::sendClipboardControl(ClipboardID id, uint32_t token, uint8_t mark, size_t bytes)
+{
+  if (supportsImmediateClipboard())
+    m_events->addEvent(Event(EventTypes::ClipboardSending, this, ClipboardChunk::control(id, token, mark, bytes)));
+}
+
+void ClientProxy1_6::sendApprovedClipboard(ClipboardID id, uint32_t token, const std::string &data)
+{
+  if (supportsImmediateClipboard())
+    StreamChunker::sendClipboard(data, data.size(), id, token, m_events, this);
+}
+
 bool ClientProxy1_6::recvClipboard()
 {
   // parse message
   ClipboardID id;
   uint32_t seq;
 
+  const auto approval = m_server->largeClipboardApproval(this);
   auto r = ClipboardChunk::assemble(
-      getStream(), m_clipboardDataCached, id, seq, m_clipboardChunkState, m_server->getMaximumClipboardSizeBytes()
+      getStream(), m_clipboardDataCached, id, seq, m_clipboardChunkState, m_server->getMaximumClipboardSizeBytes(),
+      supportsImmediateClipboard(), approval.bytes ? &approval : nullptr
   );
 
+  if (r == TransferState::Offered) {
+    m_server->receiveClipboardOffer(this, id, seq, m_clipboardChunkState.offeredBytes);
+    return true;
+  }
+  if (r == TransferState::Accepted || r == TransferState::Declined) {
+    m_server->receiveClipboardDecision(this, id, seq, r == TransferState::Accepted);
+    return true;
+  }
   if (r == TransferState::Started) {
     size_t size = ClipboardChunk::getExpectedSize(m_clipboardChunkState);
     LOG_DEBUG("receiving clipboard %d size=%zu", id, size);
@@ -66,12 +88,24 @@ bool ClientProxy1_6::recvClipboard()
         (CLOG_DEBUG "received client \"%s\" clipboard %d seqnum=%d, size=%zu", getName().c_str(), id, seq,
          m_clipboardDataCached.size())
     );
+    if (!IClipboard::validMarshalledData(m_clipboardDataCached)) {
+      return false;
+    }
+    if (supportsImmediateClipboard() && (seq & kLargeClipboardTokenBit)) {
+      m_server->receiveApprovedClipboard(this, id, seq, std::move(m_clipboardDataCached));
+      m_clipboardDataCached.clear();
+      return true;
+    }
     // save clipboard
     m_clipboard[id].m_clipboard.unmarshall(m_clipboardDataCached, 0);
     m_clipboard[id].m_sequenceNumber = seq;
     m_clipboardDataCached.clear();
     m_clipboardDataCached.shrink_to_fit();
 
+    if (supportsImmediateClipboard()) {
+      m_server->receiveClipboardData(this, id, seq);
+      return true;
+    }
     // notify
     auto *info = new ClipboardInfo;
     info->m_id = id;

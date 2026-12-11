@@ -8,6 +8,7 @@
 #pragma once
 
 #include "deskflow/IClient.h"
+#include <cstddef>
 
 namespace deskflow {
 class IStream;
@@ -52,6 +53,18 @@ public:
   }
 
   //@}
+
+  // Protocol 1.9 sends completed clipboard updates without a preceding grab.
+  virtual bool supportsImmediateClipboard() const
+  {
+    return false;
+  }
+  virtual void sendClipboardControl(ClipboardID, uint32_t, uint8_t, size_t = 0)
+  {
+  }
+  virtual void sendApprovedClipboard(ClipboardID, uint32_t, const std::string &)
+  {
+  }
 
   // IComputer
   void *getEventTarget() const override = 0;

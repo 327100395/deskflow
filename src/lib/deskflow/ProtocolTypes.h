@@ -45,7 +45,7 @@ static const int16_t kProtocolMajorVersion = 1;
  * @note When incrementing the minor version, the Deskflow application version should also increment
  * @since Protocol version 1.0
  */
-static const int16_t kProtocolMinorVersion = 8;
+static const int16_t kProtocolMinorVersion = 9;
 
 /**
  * @brief Default TCP port for Deskflow connections
@@ -157,9 +157,12 @@ static constexpr uint32_t PROTOCOL_MAX_STRING_LENGTH = 1024 * 1024;
  */
 struct ChunkType
 {
-  inline static const auto DataStart = 1; ///< Start of transfer (contains file size)
-  inline static const auto DataChunk = 2; ///< Data chunk (contains file content)
-  inline static const auto DataEnd = 3;   ///< End of transfer (transfer complete)
+  inline static const auto DataStart = 1;   ///< Start of transfer (contains file size)
+  inline static const auto DataChunk = 2;   ///< Data chunk (contains file content)
+  inline static const auto DataEnd = 3;     ///< End of transfer (transfer complete)
+  inline static const auto DataOffer = 4;   ///< 1.9 metadata only, declared byte length
+  inline static const auto DataAccept = 5;  ///< 1.9 approval for a single offer
+  inline static const auto DataDecline = 6; ///< 1.9 decline a single offer
 };
 
 /**
@@ -176,7 +179,10 @@ enum class TransferState : uint8_t
   InProgress, ///< Reception in progress
   Finished,   ///< Reception completed successfully
   Oversize,   ///< Declared size over the limit, chunks are discarded
-  Error       ///< Reception failed with error
+  Offered,
+  Accepted,
+  Declined, ///< Protocol 1.9 control messages
+  Error     ///< Reception failed with error
 };
 
 /** @} */ // end of protocol_enums group

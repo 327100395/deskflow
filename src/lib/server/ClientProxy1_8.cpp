@@ -11,9 +11,11 @@
 #include "ClientProxy1_8.h"
 
 ClientProxy1_8::ClientProxy1_8(
-    const std::string &name, deskflow::IStream *adoptedStream, Server *server, IEventQueue *events
+    const std::string &name, deskflow::IStream *adoptedStream, Server *server, IEventQueue *events,
+    bool immediateClipboard
 )
-    : ClientProxy1_7(name, adoptedStream, server, events)
+    : ClientProxy1_7(name, adoptedStream, server, events),
+      m_immediateClipboard(immediateClipboard)
 {
   synchronizeLanguages();
 }
