@@ -46,13 +46,16 @@ ServerProxy::ServerProxy(Client *client, deskflow::IStream *stream, IEventQueue 
     ClipboardChunk::send(m_stream, e.getDataObject());
   });
 
-  if (m_client->supportsClipboardOffers()) {
-    m_clipboardOfferTimer = m_events->newTimer(0.25, nullptr);
-    m_events->addHandler(EventTypes::Timer, m_clipboardOfferTimer, [this](const auto &) { pollClipboardOffers(); });
-  }
-
   // send heartbeat
   setKeepAliveRate(kKeepAliveRate);
+}
+
+void ServerProxy::enableClipboardOffers()
+{
+  if (m_clipboardOfferTimer)
+    return;
+  m_clipboardOfferTimer = m_events->newTimer(0.25, nullptr);
+  m_events->addHandler(EventTypes::Timer, m_clipboardOfferTimer, [this](const auto &) { pollClipboardOffers(); });
 }
 
 ServerProxy::~ServerProxy()

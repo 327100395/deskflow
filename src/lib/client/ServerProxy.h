@@ -52,6 +52,8 @@ public:
   void onInfoChanged();
   bool onGrabClipboard(ClipboardID);
   void onClipboardChanged(ClipboardID, const IClipboard *);
+  // Start the consent polling timer only after protocol 1.9 is negotiated.
+  void enableClipboardOffers();
   void offerClipboard(ClipboardID id, std::string data);
   void localClipboardChanged(ClipboardID id);
 
