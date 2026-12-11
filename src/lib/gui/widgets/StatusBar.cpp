@@ -11,6 +11,7 @@
 #include <QEvent>
 #include <QLabel>
 #include <QPushButton>
+#include <QProgressBar>
 #include <QTimer>
 
 StatusBar::StatusBar(QWidget *parent)
@@ -19,7 +20,9 @@ StatusBar::StatusBar(QWidget *parent)
       m_lblSecurityIcon{new QLabel(this)},
       m_lblStatus{new QLabel(this)},
       m_btnUpdate{new QPushButton(this)},
-      m_retryTimer{new QTimer(this)}
+      m_retryTimer{new QTimer(this)},
+      m_clipboardProgress{new QProgressBar(this)},
+      m_clipboardProgressTimer{new QTimer(this)}
 {
   static const auto btnHeight = height() - 2;
   static const auto btnSize = QSize(btnHeight, btnHeight);
@@ -53,8 +56,28 @@ StatusBar::StatusBar(QWidget *parent)
   m_retryTimer->setSingleShot(false);
   connect(m_retryTimer, &QTimer::timeout, this, &StatusBar::updateTimerLabel);
 
+  m_clipboardProgress->setRange(0, 100);
+  m_clipboardProgress->setFormat(tr("Clipboard %p%"));
+  m_clipboardProgress->setMinimumWidth(100);
+  m_clipboardProgress->hide();
+  addPermanentWidget(m_clipboardProgress);
+  m_clipboardProgressTimer->setSingleShot(true);
+  connect(m_clipboardProgressTimer, &QTimer::timeout, m_clipboardProgress, &QProgressBar::hide);
+
   updateText();
   adjustSize();
+}
+
+void StatusBar::setClipboardReceiveProgress(int percent, quint64 received, quint64 total)
+{
+  if (percent < 0 || percent > 100 || received > total || total == 0) {
+    return;
+  }
+  m_clipboardProgress->setValue(percent);
+  m_clipboardProgress->setToolTip(tr("Clipboard received: %1 / %2 bytes").arg(received).arg(total));
+  m_clipboardProgress->show();
+  // Hide completed or stalled progress without implying successful clipboard insertion.
+  m_clipboardProgressTimer->start(percent == 100 ? 3000 : 30000);
 }
 
 // clang-format off
@@ -63,6 +86,10 @@ void StatusBar::setStatus(ConnectionState connectionState, ProcessState processS
   if (m_retryTimer->isActive())
     m_retryTimer->stop();
   setSecurityIconVisible(false);
+  if (processState != ProcessState::Started || connectionState == ConnectionState::Disconnected) {
+    m_clipboardProgressTimer->stop();
+    m_clipboardProgress->hide();
+  }
   switch (processState) {
     using enum ProcessState;
     case Starting:

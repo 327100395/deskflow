@@ -763,6 +763,20 @@ void MainWindow::setTrayIcon()
 void MainWindow::handleLogLine(const QString &line)
 {
   m_logDock->appendLine(line);
+  // Progress telemetry is display-only and cannot grant permission or trigger a transfer.
+  static const QRegularExpression progressPattern(
+      QStringLiteral(R"(clipboard receive progress: (\d{1,3})% \((\d+)/(\d+) bytes\)\s*$)")
+  );
+  const auto match = progressPattern.match(line);
+  if (match.hasMatch()) {
+    bool percentOk = false, receivedOk = false, totalOk = false;
+    const auto percent = match.captured(1).toInt(&percentOk);
+    const auto received = match.captured(2).toULongLong(&receivedOk);
+    const auto total = match.captured(3).toULongLong(&totalOk);
+    if (percentOk && receivedOk && totalOk) {
+      m_statusBar->setClipboardReceiveProgress(percent, received, total);
+    }
+  }
 }
 
 void MainWindow::handleUnrecognisedClient(const QString &clientName)

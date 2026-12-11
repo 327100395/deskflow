@@ -10,6 +10,7 @@
 #include "deskflow/ProtocolTypes.h"
 #include "deskflow/ProtocolUtil.h"
 #include "io/IStream.h"
+#include <algorithm>
 #include <cstring>
 #include <limits>
 
@@ -112,12 +113,16 @@ TransferState ClipboardChunk::assemble(
     clearCachedData(dataCached);
     state.expectedSize = static_cast<size_t>(expected);
     state.active = true;
+    state.progressPercent = 0;
 
     if (isOversize()) {
       LOG_WARN("not receiving clipboard data, exceeds limit, size: %zu, limit: %zu", state.expectedSize, maxDataSize);
       return Oversize;
     }
 
+    if (state.expectedSize >= 512 * 1024) {
+      LOG_INFO("clipboard receive progress: 0%% (0/%zu bytes)", state.expectedSize);
+    }
     LOG_DEBUG("start receiving clipboard data, expected size=%zu", state.expectedSize);
     return Started;
   } else if (mark == ChunkType::DataChunk) {
@@ -142,6 +147,18 @@ TransferState ClipboardChunk::assemble(
     }
 
     dataCached.append(data);
+    if (state.expectedSize != 0) {
+      // Use floating-point division to avoid overflowing when calculating percent.
+      // Reserve 100% for the successfully validated end marker.
+      const auto percent = static_cast<unsigned int>(
+          std::min(99.0L, 100.0L * static_cast<long double>(dataCached.size()) /
+                              static_cast<long double>(state.expectedSize))
+      );
+      if (state.expectedSize >= 512 * 1024 && percent / 10 > state.progressPercent / 10) {
+        LOG_INFO("clipboard receive progress: %u%% (%zu/%zu bytes)", percent, dataCached.size(), state.expectedSize);
+      }
+      state.progressPercent = percent;
+    }
     return TransferState::InProgress;
   } else if (mark == ChunkType::DataEnd) {
     if (!state.active) {
@@ -162,6 +179,10 @@ TransferState ClipboardChunk::assemble(
       LOG_ERR("corrupted clipboard data, expected size=%zu actual size=%zu", state.expectedSize, dataCached.size());
       reset();
       return Error;
+    }
+    state.progressPercent = 100;
+    if (state.expectedSize >= 512 * 1024) {
+      LOG_INFO("clipboard receive progress: 100%% (%zu/%zu bytes)", dataCached.size(), state.expectedSize);
     }
     return Finished;
   }

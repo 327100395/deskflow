@@ -12,6 +12,7 @@
 
 class QPushButton;
 class QLabel;
+class QProgressBar;
 
 using ProcessState = deskflow::core::ProcessState;
 using ConnectionState = deskflow::core::ConnectionState;
@@ -31,6 +32,7 @@ public:
   void setSecurityLevel(const QString &securityLevel);
   void setBtnFingerprintVisible(bool visible);
   void updateFound(const QString &version);
+  void setClipboardReceiveProgress(int percent, quint64 received, quint64 total);
 
 Q_SIGNALS:
   void requestShowMyFingerprints();
@@ -50,4 +52,6 @@ private:
   QString m_securityLevel;
   int m_connectionInterval = -1;
   QTimer *m_retryTimer = nullptr;
+  QProgressBar *m_clipboardProgress = nullptr;
+  QTimer *m_clipboardProgressTimer = nullptr;
 };

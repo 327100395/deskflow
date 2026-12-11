@@ -240,9 +240,13 @@ void ClipboardChunksTests::assembleAllowsDataAtExpectedSizeAndLimit()
   ClipboardChunkAssemblyState state;
 
   QCOMPARE(ClipboardChunk::assemble(&stream, cached, id, seq, state, 4), TransferState::Started);
+  QCOMPARE(state.progressPercent, 0u);
   QCOMPARE(ClipboardChunk::assemble(&stream, cached, id, seq, state, 4), TransferState::InProgress);
+  QCOMPARE(state.progressPercent, 50u);
   QCOMPARE(ClipboardChunk::assemble(&stream, cached, id, seq, state, 4), TransferState::InProgress);
+  QCOMPARE(state.progressPercent, 99u);
   QCOMPARE(ClipboardChunk::assemble(&stream, cached, id, seq, state, 4), TransferState::Finished);
+  QCOMPARE(state.progressPercent, 100u);
 
   QCOMPARE(cached, std::string("ABCD"));
   QCOMPARE(id, static_cast<ClipboardID>(0));

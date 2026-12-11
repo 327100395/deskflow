@@ -23,6 +23,7 @@ struct ClipboardChunkAssemblyState
 {
   size_t expectedSize = 0;
   bool active = false;
+  unsigned int progressPercent = 0;
 };
 
 class ClipboardChunk : public Chunk
