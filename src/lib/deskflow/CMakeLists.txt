@@ -40,8 +40,6 @@ add_library(${lib_name} STATIC ${PLATFORM_CODE}
   ClipboardChunk.h
   ClipboardConsent.cpp
   ClipboardConsent.h
-  FileClipboardBundle.cpp
-  FileClipboardBundle.h
   Computer.cpp
   Computer.h
   DeskflowException.cpp

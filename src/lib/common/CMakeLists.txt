@@ -14,6 +14,8 @@ add_library(common STATIC
   Action.h
   Coordinate.h
   Enums.h
+  ../deskflow/FileClipboardBundle.cpp
+  ../deskflow/FileClipboardBundle.h
   ExitCodes.h
   Hotkey.cpp
   Hotkey.h

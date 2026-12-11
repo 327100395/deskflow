@@ -188,12 +188,12 @@ std::string OSXClipboard::get(Format format) const
     return result;
 
   if (format == Format::Files) {
-    CFIndex count = 0;
-    if (PasteboardGetItemCount(m_pboard, &count) != noErr || count <= 0 ||
+    ItemCount count = 0;
+    if (PasteboardGetItemCount(m_pboard, &count) != noErr || count == 0 ||
         static_cast<size_t>(count) > deskflow::fileclipboard::kMaxFiles)
       return {};
     QByteArray uris;
-    for (CFIndex i = 1; i <= count; ++i) {
+    for (ItemCount i = 1; i <= count; ++i) {
       CFDataRef bytes = nullptr;
       if (PasteboardGetItemIdentifier(m_pboard, i, &item) != noErr ||
           PasteboardCopyItemFlavorData(m_pboard, item, CFSTR("public.file-url"), &bytes) != noErr || !bytes)
