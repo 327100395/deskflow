@@ -45,6 +45,7 @@ private:
   mutable Time m_time;
   ConverterList m_converters;
   PasteboardRef m_pboard;
+  long long m_publishedFileChangeCount = -1;
 };
 
 //! Clipboard format converter interface

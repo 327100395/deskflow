@@ -58,6 +58,12 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: ctest --test-dir build/src/unittests -C Release --output-on-failure -R Clipboard --no-tests=error
+      - name: Native macOS file pasteboard regression
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          xcrun clang -arch x86_64 -framework Cocoa -Isrc/lib src/lib/platform/OSXPasteboardPeeker.m src/unittests/platform/OSXFileClipboardNativeTest.m -o build/clipboard-native-test
+          build/clipboard-native-test
       - name: Package
         run: cmake --build build --config Release -j8 --target package
       - name: Upload test package

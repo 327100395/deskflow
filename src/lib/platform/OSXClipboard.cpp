@@ -15,6 +15,7 @@
 #include "platform/OSXClipboardTextConverter.h"
 #include "platform/OSXClipboardUTF16Converter.h"
 #include "platform/OSXClipboardUTF8Converter.h"
+#include "platform/OSXPasteboardPeeker.h"
 
 //
 // OSXClipboard
@@ -53,6 +54,7 @@ bool OSXClipboard::empty()
   if (m_pboard == nullptr)
     return false;
 
+  m_publishedFileChangeCount = -1;
   OSStatus err = PasteboardClear(m_pboard);
   if (err != noErr) {
     LOG_WARN("failed to clear clipboard: error %i", err);
@@ -70,6 +72,14 @@ bool OSXClipboard::synchronize()
   PasteboardSyncFlags flags = PasteboardSynchronize(m_pboard);
   LOG_VERBOSE("flags: %x", flags);
 
+  // AppKit uses a different pasteboard client from the Carbon reader.
+  // Suppress only the exact native write we made; new local copies still sync.
+  if (m_publishedFileChangeCount >= 0) {
+    if (getClipboardChangeCount() == m_publishedFileChangeCount)
+      return false;
+    m_publishedFileChangeCount = -1;
+  }
+
   if ((flags & kPasteboardModified) && !(flags & kPasteboardClientIsOwner)) {
     return true;
   }
@@ -83,18 +93,25 @@ void OSXClipboard::add(Format format, const std::string &data)
 
   if (format == Format::Files) {
     const auto paths = deskflow::fileclipboard::materialize(data);
-    int index = 1;
-    for (const auto &path : paths) {
-      auto uri = deskflow::fileclipboard::urisFromPaths({path}).trimmed();
-      auto ref = CFDataCreate(kCFAllocatorDefault, reinterpret_cast<const UInt8 *>(uri.constData()), uri.size());
-      if (ref) {
-        PasteboardPutItemFlavor(
-            m_pboard, reinterpret_cast<PasteboardItemID>(static_cast<uintptr_t>(index++)), CFSTR("public.file-url"),
-            ref, kPasteboardFlavorNoFlags
-        );
-        CFRelease(ref);
-      }
+    if (paths.isEmpty()) {
+      LOG_WARN("received file clipboard could not be staged locally");
+      return;
     }
+    std::vector<QByteArray> utf8Paths;
+    std::vector<const char *> nativePaths;
+    utf8Paths.reserve(paths.size());
+    nativePaths.reserve(paths.size());
+    for (const auto &path : paths)
+      utf8Paths.push_back(path.toUtf8());
+    for (const auto &path : utf8Paths)
+      nativePaths.push_back(path.constData());
+    m_publishedFileChangeCount = writeClipboardFilePaths(nativePaths.data(), nativePaths.size(), nullptr);
+    if (m_publishedFileChangeCount < 0) {
+      LOG_WARN("failed to publish received file clipboard to macOS pasteboard");
+      return;
+    }
+    PasteboardSynchronize(m_pboard);
+    LOG_INFO("published %zu received file(s) to macOS clipboard", nativePaths.size());
     return;
   }
   LOG_DEBUG("add %d bytes to clipboard format: %d", data.size(), format);

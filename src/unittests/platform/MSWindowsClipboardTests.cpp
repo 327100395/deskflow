@@ -11,6 +11,10 @@
 #include "platform/MSWindowsClipboard.h"
 #include "platform/MSWindowsClipboardBitmapConverter.h"
 
+#include "deskflow/Clipboard.h"
+#include "deskflow/FileClipboardBundle.h"
+#include <QFile>
+#include <QTemporaryDir>
 #include <QtEndian>
 
 void MSWindowsClipboardTests::initTestCase()
@@ -196,6 +200,39 @@ void MSWindowsClipboardTests::preservesHealthyMacV5Bitmap()
   QCOMPARE(std::string(result, GlobalSize(handle)), dib);
   GlobalUnlock(handle);
   GlobalFree(handle);
+}
+
+void MSWindowsClipboardTests::nativeFileClipboardRoundTrip()
+{
+  QTemporaryDir dir;
+  QVERIFY(dir.isValid());
+  const auto path = dir.filePath(QStringLiteral("sample.png"));
+  const QByteArray bytes("PNG\0binary\xff", 11);
+  QFile file(path);
+  QVERIFY(file.open(QIODevice::WriteOnly));
+  QCOMPARE(file.write(bytes), bytes.size());
+  file.close();
+  const auto bundle = deskflow::fileclipboard::pack({path});
+  QVERIFY(deskflow::fileclipboard::valid(bundle));
+  {
+    MSWindowsClipboard clipboard(NULL);
+    QVERIFY(clipboard.open(0));
+    QVERIFY(clipboard.empty());
+    clipboard.add(IClipboard::Format::Files, bundle);
+    QVERIFY(clipboard.has(IClipboard::Format::Files));
+    QCOMPARE(clipboard.get(IClipboard::Format::Files), bundle);
+    clipboard.close();
+  }
+  {
+    MSWindowsClipboard clipboard(NULL);
+    Clipboard wire;
+    QVERIFY(IClipboard::copy(&wire, &clipboard));
+    QVERIFY(IClipboard::validMarshalledData(wire.marshall()));
+    QVERIFY(wire.open(0));
+    QVERIFY(wire.has(IClipboard::Format::Files));
+    QCOMPARE(wire.get(IClipboard::Format::Files), bundle);
+    wire.close();
+  }
 }
 
 QTEST_MAIN(MSWindowsClipboardTests)

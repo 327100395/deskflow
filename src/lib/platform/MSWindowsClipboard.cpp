@@ -201,11 +201,15 @@ std::string MSWindowsClipboard::get(Format format) const
 {
   if (format == Format::Files) {
     const auto drop = static_cast<HDROP>(GetClipboardData(CF_HDROP));
-    if (!drop)
+    if (!drop) {
+      LOG_WARN("Windows file clipboard has no readable CF_HDROP handle");
       return {};
+    }
     const auto count = DragQueryFileW(drop, 0xffffffff, nullptr, 0);
-    if (!count || count > deskflow::fileclipboard::kMaxFiles)
+    if (!count || count > deskflow::fileclipboard::kMaxFiles) {
+      LOG_WARN("Windows file clipboard has an unsupported file count: %u", count);
       return {};
+    }
     QStringList paths;
     for (UINT i = 0; i < count; ++i) {
       const auto length = DragQueryFileW(drop, i, nullptr, 0);
@@ -216,7 +220,12 @@ std::string MSWindowsClipboard::get(Format format) const
         return {};
       paths.append(QString::fromWCharArray(path.data(), length));
     }
-    return deskflow::fileclipboard::pack(paths);
+    auto bundle = deskflow::fileclipboard::pack(paths);
+    if (bundle.empty())
+      LOG_WARN("Windows file clipboard could not be packed (unreadable, unsupported or oversized selection)");
+    else
+      LOG_INFO("packed %u Windows clipboard file(s), %zu bytes", count, bundle.size());
+    return bundle;
   }
   // find the converter for the first clipboard format we can handle
   IMSWindowsClipboardConverter *converter = nullptr;
