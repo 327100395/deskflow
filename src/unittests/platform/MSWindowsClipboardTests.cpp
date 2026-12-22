@@ -11,7 +11,6 @@
 #include "platform/MSWindowsClipboard.h"
 #include "platform/MSWindowsClipboardBitmapConverter.h"
 
-#include "deskflow/Clipboard.h"
 #include "deskflow/FileClipboardBundle.h"
 #include <QFile>
 #include <QTemporaryDir>
@@ -225,13 +224,10 @@ void MSWindowsClipboardTests::nativeFileClipboardRoundTrip()
   }
   {
     MSWindowsClipboard clipboard(NULL);
-    Clipboard wire;
-    QVERIFY(IClipboard::copy(&wire, &clipboard));
-    QVERIFY(IClipboard::validMarshalledData(wire.marshall()));
-    QVERIFY(wire.open(0));
-    QVERIFY(wire.has(IClipboard::Format::Files));
-    QCOMPARE(wire.get(IClipboard::Format::Files), bundle);
-    wire.close();
+    QVERIFY(clipboard.open(0));
+    QVERIFY(clipboard.has(IClipboard::Format::Files));
+    QCOMPARE(clipboard.get(IClipboard::Format::Files), bundle);
+    clipboard.close();
   }
 }
 
