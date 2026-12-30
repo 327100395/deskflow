@@ -27,6 +27,8 @@ if(WIN32)
     IMSWindowsClipboardFacade.h
     MSWindowsClipboard.cpp
     MSWindowsClipboard.h
+    MSWindowsUserClipboard.cpp
+    MSWindowsUserClipboard.h
     MSWindowsClipboardAnyTextConverter.cpp
     MSWindowsClipboardAnyTextConverter.h
     MSWindowsClipboardBitmapConverter.cpp
@@ -183,7 +185,7 @@ add_library(platform STATIC ${PLATFORM_SOURCES})
 target_link_libraries(platform PUBLIC client ${libs})
 
 if(WIN32)
-  target_link_libraries(platform PRIVATE shell32)
+  target_link_libraries(platform PRIVATE shell32 wtsapi32 userenv advapi32)
 endif()
 
 if(UNIX)

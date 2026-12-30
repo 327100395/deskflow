@@ -21,6 +21,7 @@
 #include "deskflow/ClientApp.h"
 #include "deskflow/Clipboard.h"
 #include "deskflow/FileClipboardBundle.h"
+#include "platform/MSWindowsUserClipboard.h"
 #include "deskflow/DisplayException.h"
 #include "deskflow/KeyMap.h"
 #include "platform/MSWindowsClipboard.h"
@@ -462,6 +463,37 @@ void *MSWindowsComputer::getEventTarget() const
 
 bool MSWindowsComputer::getClipboard(ClipboardID, IClipboard *dst) const
 {
+  using namespace deskflow::platform::userclipboard;
+  // A SYSTEM service can observe the clipboard change but cannot necessarily
+  // see Explorer's CF_HDROP (Windows filters formats by security context).
+  // Read the file selection as the current logged-on user, not as SYSTEM.
+  // This also keeps the underlying file reads subject to that user's ACLs.
+  auto userSelection = probeFromSystemCore();
+  switch (userSelection.status) {
+  case Status::Files: {
+    if (!dst->open(0))
+      return false;
+    const bool copied = dst->empty();
+    if (copied)
+      dst->add(IClipboard::Format::Files, userSelection.bundle);
+    dst->close();
+    if (copied)
+      LOG_INFO("packed Windows file clipboard in interactive user context, %zu bytes", userSelection.bundle.size());
+    return copied;
+  }
+  case Status::Retry:
+    m_clipboardRetryPending = true;
+    return false;
+  case Status::Invalid:
+    LOG_WARN("interactive user file selection could not be packed");
+    return false;
+  case Status::Owned:
+    return false;
+  case Status::NotRequired:
+  case Status::NoFiles:
+    break;
+  }
+
   // For a native read we do not need ownership of the source clipboard.
   MSWindowsClipboard src(nullptr);
   if (!src.open(0)) {

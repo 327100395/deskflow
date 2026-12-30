@@ -19,6 +19,8 @@
 
 #if defined(Q_OS_WIN)
 #include "arch/win32/ArchMiscWindows.h"
+#include "platform/MSWindowsUserClipboard.h"
+#include <string_view>
 #endif
 
 #include <QApplication>
@@ -70,6 +72,13 @@ App *createApp(const CoreArgParser &parser, EventQueue &events, const QString &p
 int main(int argc, char **argv)
 {
 #if defined(Q_OS_WIN)
+  // The service can launch this exact executable in the logged-on user's
+  // context for an isolated native file read. Do not start the regular app,
+  // log stream, single-instance lock, input hooks, or network endpoints.
+  if (argc == 2 && std::string_view(argv[1]) == deskflow::platform::userclipboard::kProbeArgument) {
+    QCoreApplication clipboardProbe(argc, argv);
+    return deskflow::platform::userclipboard::runProbe();
+  }
   ArchMiscWindows::setInstanceWin32(GetModuleHandle(nullptr));
 #endif
 

@@ -10,6 +10,7 @@
 
 #include "platform/MSWindowsClipboard.h"
 #include "platform/MSWindowsClipboardBitmapConverter.h"
+#include "platform/MSWindowsUserClipboard.h"
 
 #include "deskflow/FileClipboardBundle.h"
 #include <QFile>
@@ -274,6 +275,11 @@ void MSWindowsClipboardTests::externalFileDropReplacesPreviousClipboard()
   QCOMPARE(QFileInfo(paths.front()).canonicalFilePath(), QFileInfo(path).canonicalFilePath());
   const auto bundle = deskflow::fileclipboard::pack(paths);
   QVERIFY(deskflow::fileclipboard::valid(bundle));
+  // The same path used inside the interactive user probe must capture an
+  // externally published selection as complete bytes, not a path reference.
+  const auto captured = deskflow::platform::userclipboard::captureFileSelection();
+  QCOMPARE(static_cast<int>(captured.status), static_cast<int>(deskflow::platform::userclipboard::Status::Files));
+  QCOMPARE(captured.bundle, bundle);
 
   MSWindowsClipboard writer(owner);
   QVERIFY(writer.open(0));
@@ -288,6 +294,8 @@ void MSWindowsClipboardTests::externalFileDropReplacesPreviousClipboard()
   QCOMPARE(reader.get(IClipboard::Format::Files), bundle);
   QVERIFY(IsClipboardFormatAvailable(RegisterClipboardFormatW(L"Preferred DropEffect")));
   reader.close();
+  const auto owned = deskflow::platform::userclipboard::captureFileSelection();
+  QCOMPARE(static_cast<int>(owned.status), static_cast<int>(deskflow::platform::userclipboard::Status::Owned));
   DestroyWindow(owner);
 }
 
