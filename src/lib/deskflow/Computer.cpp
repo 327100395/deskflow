@@ -217,7 +217,8 @@ void Computer::setClipboard(ClipboardID id, const IClipboard *clipboard)
       return;
     }
   }
-  m_computer->setClipboard(id, clipboard);
+  if (!m_computer->setClipboard(id, clipboard))
+    LOG_WARN("received clipboard payload could not replace the native clipboard");
 }
 
 void Computer::grabClipboard(ClipboardID id)

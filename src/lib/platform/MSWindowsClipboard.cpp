@@ -22,6 +22,57 @@
 // MSWindowsClipboard
 //
 
+namespace {
+HGLOBAL createFileDrop(const QStringList &paths)
+{
+  if (paths.isEmpty())
+    return nullptr;
+  std::wstring list;
+  for (const auto &path : paths) {
+    list += path.toStdWString();
+    list += L'\0';
+  }
+  list += L'\0';
+  const auto bytes = list.size() * sizeof(wchar_t);
+  auto handle = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, sizeof(DROPFILES) + bytes);
+  if (!handle)
+    return nullptr;
+  auto *header = static_cast<DROPFILES *>(GlobalLock(handle));
+  if (!header) {
+    GlobalFree(handle);
+    return nullptr;
+  }
+  header->pFiles = sizeof(DROPFILES);
+  header->fWide = TRUE;
+  std::memcpy(reinterpret_cast<char *>(header) + sizeof(DROPFILES), list.data(), bytes);
+  GlobalUnlock(handle);
+  return handle;
+}
+
+bool publishFileDrop(HGLOBAL handle)
+{
+  if (!SetClipboardData(CF_HDROP, handle)) {
+    GlobalFree(handle);
+    return false;
+  }
+
+  // Received files are copies, even when Explorer used Cut at the source.
+  const auto effect = GlobalAlloc(GMEM_MOVEABLE, sizeof(DWORD));
+  if (effect) {
+    auto *value = static_cast<DWORD *>(GlobalLock(effect));
+    if (value) {
+      *value = DROPEFFECT_COPY;
+      GlobalUnlock(effect);
+      if (!SetClipboardData(RegisterClipboardFormatW(L"Preferred DropEffect"), effect))
+        GlobalFree(effect);
+    } else {
+      GlobalFree(effect);
+    }
+  }
+  return true;
+}
+} // namespace
+
 UINT MSWindowsClipboard::s_ownershipFormat = 0;
 
 MSWindowsClipboard::MSWindowsClipboard(HWND window)
@@ -90,28 +141,10 @@ void MSWindowsClipboard::add(Format format, const std::string &data)
 {
   if (format == Format::Files) {
     const auto paths = deskflow::fileclipboard::materialize(data);
-    if (paths.isEmpty())
-      return;
-    std::wstring list;
-    for (const auto &path : paths) {
-      list += path.toStdWString();
-      list += L'\0';
+    if (const auto handle = createFileDrop(paths)) {
+      if (!publishFileDrop(handle))
+        LOG_WARN("failed to publish received files to Windows clipboard: %lu", GetLastError());
     }
-    list += L'\0';
-    const auto bytes = list.size() * sizeof(wchar_t);
-    auto handle = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, sizeof(DROPFILES) + bytes);
-    if (!handle)
-      return;
-    auto *header = static_cast<DROPFILES *>(GlobalLock(handle));
-    if (!header) {
-      GlobalFree(handle);
-      return;
-    }
-    header->pFiles = sizeof(DROPFILES);
-    header->fWide = TRUE;
-    std::memcpy(reinterpret_cast<char *>(header) + sizeof(DROPFILES), list.data(), bytes);
-    GlobalUnlock(handle);
-    m_facade->write(handle, CF_HDROP);
     return;
   }
   // exit early if there is no data to prevent spurious "failed to convert clipboard data" errors
@@ -199,34 +232,8 @@ bool MSWindowsClipboard::has(Format format) const
 
 std::string MSWindowsClipboard::get(Format format) const
 {
-  if (format == Format::Files) {
-    const auto drop = static_cast<HDROP>(GetClipboardData(CF_HDROP));
-    if (!drop) {
-      LOG_WARN("Windows file clipboard has no readable CF_HDROP handle");
-      return {};
-    }
-    const auto count = DragQueryFileW(drop, 0xffffffff, nullptr, 0);
-    if (!count || count > deskflow::fileclipboard::kMaxFiles) {
-      LOG_WARN("Windows file clipboard has an unsupported file count: %u", count);
-      return {};
-    }
-    QStringList paths;
-    for (UINT i = 0; i < count; ++i) {
-      const auto length = DragQueryFileW(drop, i, nullptr, 0);
-      if (!length || length > 32767)
-        return {};
-      std::wstring path(length + 1, L'\0');
-      if (DragQueryFileW(drop, i, path.data(), length + 1) != length)
-        return {};
-      paths.append(QString::fromWCharArray(path.data(), length));
-    }
-    auto bundle = deskflow::fileclipboard::pack(paths);
-    if (bundle.empty())
-      LOG_WARN("Windows file clipboard could not be packed (unreadable, unsupported or oversized selection)");
-    else
-      LOG_INFO("packed %u Windows clipboard file(s), %zu bytes", count, bundle.size());
-    return bundle;
-  }
+  if (format == Format::Files)
+    return deskflow::fileclipboard::pack(getFilePaths());
   // find the converter for the first clipboard format we can handle
   IMSWindowsClipboardConverter *converter = nullptr;
   for (ConverterList::const_iterator index = m_converters.begin(); index != m_converters.end(); ++index) {
@@ -255,6 +262,57 @@ std::string MSWindowsClipboard::get(Format format) const
 
   // convert
   return converter->toIClipboard(win32Data);
+}
+
+QStringList MSWindowsClipboard::getFilePaths() const
+{
+  const auto drop = static_cast<HDROP>(GetClipboardData(CF_HDROP));
+  if (!drop) {
+    LOG_WARN("Windows file clipboard has no readable CF_HDROP handle");
+    return {};
+  }
+  const auto count = DragQueryFileW(drop, 0xffffffff, nullptr, 0);
+  if (!count || count > deskflow::fileclipboard::kMaxFiles) {
+    LOG_WARN("Windows file clipboard has an unsupported file count: %u", count);
+    return {};
+  }
+  QStringList paths;
+  for (UINT i = 0; i < count; ++i) {
+    const auto length = DragQueryFileW(drop, i, nullptr, 0);
+    if (!length || length > 32767)
+      return {};
+    std::wstring path(length + 1, L'\0');
+    if (DragQueryFileW(drop, i, path.data(), length + 1) != length)
+      return {};
+    paths.append(QString::fromWCharArray(path.data(), length));
+  }
+  return paths;
+}
+
+bool MSWindowsClipboard::writeFiles(const std::string &bundle)
+{
+  const auto paths = deskflow::fileclipboard::materialize(bundle);
+  const auto handle = createFileDrop(paths);
+  if (!handle) {
+    LOG_WARN("received file clipboard could not be staged for Windows");
+    return false;
+  }
+  if (!open(0)) {
+    GlobalFree(handle);
+    return false;
+  }
+  if (!empty()) {
+    GlobalFree(handle);
+    close();
+    return false;
+  }
+  const bool written = publishFileDrop(handle);
+  close();
+  if (written)
+    LOG_INFO("published %zu received file(s) to Windows clipboard", static_cast<size_t>(paths.size()));
+  else
+    LOG_WARN("failed to publish received files to Windows clipboard: %lu", GetLastError());
+  return written;
 }
 
 void MSWindowsClipboard::clearConverters()

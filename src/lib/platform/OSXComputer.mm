@@ -230,7 +230,28 @@ void *OSXComputer::getEventTarget() const
 
 bool OSXComputer::getClipboard(ClipboardID, IClipboard *dst) const
 {
-  return Clipboard::copy(dst, &m_pasteboard);
+  if (!m_pasteboard.open(0)) {
+    m_clipboardRetryPending = true;
+    return false;
+  }
+  const bool hasFiles = m_pasteboard.has(IClipboard::Format::Files);
+  if (!hasFiles) {
+    m_pasteboard.close();
+    return Clipboard::copy(dst, &m_pasteboard);
+  }
+  const auto bundle = m_pasteboard.get(IClipboard::Format::Files);
+  m_pasteboard.close();
+  if (bundle.empty()) {
+    m_clipboardRetryPending = true;
+    return false;
+  }
+  if (!dst->open(0))
+    return false;
+  const bool copied = dst->empty();
+  if (copied)
+    dst->add(IClipboard::Format::Files, bundle);
+  dst->close();
+  return copied;
 }
 
 void OSXComputer::getShape(int32_t &x, int32_t &y, int32_t &w, int32_t &h) const
@@ -691,7 +712,9 @@ void OSXComputer::hideCursor()
 void OSXComputer::enable()
 {
   // watch the clipboard
-  m_clipboardTimer = m_events->newTimer(1.0, nullptr);
+  m_clipboardRetryPending = false;
+  m_clipboardRetries = 0;
+  m_clipboardTimer = m_events->newTimer(0.2, nullptr);
   m_events->addHandler(EventTypes::Timer, m_clipboardTimer, [this](const auto &) { checkClipboards(); });
 
   m_axTimer = m_events->newTimer(1.0, nullptr);
@@ -836,17 +859,28 @@ void OSXComputer::leave()
 
 bool OSXComputer::setClipboard(ClipboardID, const IClipboard *src)
 {
-  if (src != nullptr) {
-    LOG_DEBUG("setting clipboard");
-    Clipboard::copy(&m_pasteboard, src);
-  }
-  return true;
+  if (!src)
+    return true;
+  if (!src->open(0))
+    return false;
+  const bool hasFiles = src->has(IClipboard::Format::Files);
+  const auto bundle = hasFiles ? src->get(IClipboard::Format::Files) : std::string{};
+  src->close();
+  if (hasFiles)
+    return m_pasteboard.writeFiles(bundle);
+  LOG_DEBUG("setting clipboard");
+  return Clipboard::copy(&m_pasteboard, src);
 }
 
 void OSXComputer::checkClipboards()
 {
   LOG_VERBOSE("checking clipboard");
-  if (m_pasteboard.synchronize()) {
+  const bool changed = m_pasteboard.synchronize();
+  const bool retry = m_clipboardRetryPending;
+  m_clipboardRetryPending = false;
+  if (changed)
+    m_clipboardRetries = 0;
+  if (changed || (retry && ++m_clipboardRetries <= 8)) {
     LOG_DEBUG("clipboard changed");
     sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardClipboard);
     sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardSelection);

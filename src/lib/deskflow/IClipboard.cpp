@@ -11,6 +11,7 @@
 #include "deskflow/FileClipboardBundle.h"
 
 #include <assert.h>
+#include <utility>
 #include <vector>
 
 //
@@ -164,23 +165,31 @@ bool IClipboard::copy(IClipboard *dst, const IClipboard *src, Time time)
   assert(dst != nullptr);
   assert(src != nullptr);
 
-  bool success = false;
-  if (src->open(time)) {
-    if (dst->open(time)) {
-      if (dst->empty()) {
-        for (int32_t format = 0; format != static_cast<int>(Format::TotalFormats); ++format) {
-          auto eFormat = (IClipboard::Format)format;
-          if (src->has(eFormat)) {
-            dst->add(eFormat, src->get(eFormat));
-          }
-        }
-        success = true;
-      }
-      dst->close();
+  // Snapshot the source before touching the destination. In particular a
+  // failed native file-list read must not clear a previously valid clipboard.
+  if (!src->open(time))
+    return false;
+  std::vector<std::pair<Format, std::string>> formats;
+  for (int32_t format = 0; format != static_cast<int>(Format::TotalFormats); ++format) {
+    const auto type = static_cast<Format>(format);
+    if (!src->has(type))
+      continue;
+    auto data = src->get(type);
+    if (type == Format::Files && !deskflow::fileclipboard::valid(data)) {
+      src->close();
+      return false;
     }
-    src->close();
+    formats.emplace_back(type, std::move(data));
   }
+  src->close();
 
+  if (!dst->open(time))
+    return false;
+  const bool success = dst->empty();
+  if (success)
+    for (const auto &[type, data] : formats)
+      dst->add(type, data);
+  dst->close();
   return success;
 }
 

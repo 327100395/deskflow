@@ -26,17 +26,37 @@ int main(void)
     NSString *image = [folder stringByAppendingPathComponent:@"sample image.png"];
     NSString *other = [folder stringByAppendingPathComponent:@"其他.bin"];
     NSData *png = [[NSData alloc] initWithBase64EncodedString:
-        @"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a5ioAAAAASUVORK5CYII=" options:0];
+        @"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAEElEQVR4AQEFAPr/AOcxTP8FywJk8oamEAAAAABJRU5ErkJggg==" options:0];
     require([png writeToFile:image atomically:YES] &&
             [@"fixture" writeToFile:other atomically:YES encoding:NSUTF8StringEncoding error:NULL],
             @"could not write source fixtures");
     CFStringRef name = (__bridge CFStringRef)board.name;
     NSDictionary *options = @{NSPasteboardURLReadingFileURLsOnlyKey:@YES};
+    // Publish Finder-compatible URLs independently from the Deskflow writer.
+    [board clearContents];
+    require([board writeObjects:@[[NSURL fileURLWithPath:image], [NSURL fileURLWithPath:other]]],
+            @"could not seed a native file selection");
+    CFArrayRef captured = copyClipboardFilePaths(name);
+    require(captured && CFArrayGetCount(captured) == 2 &&
+            [(__bridge NSString *)CFArrayGetValueAtIndex(captured, 0) isEqualToString:image] &&
+            [(__bridge NSString *)CFArrayGetValueAtIndex(captured, 1) isEqualToString:other],
+            @"native file capture failed");
+    CFRelease(captured);
+
+    [board clearContents];
+    require([board setString:@"previous clipboard" forType:NSPasteboardTypeString],
+            @"could not seed previous clipboard");
     const char *single[] = {image.UTF8String};
     require(writeClipboardFilePaths(single, 1, name) >= 0, @"single image publication failed");
     NSArray<NSURL *> *urls = [board readObjectsForClasses:@[[NSURL class]] options:options];
     require(urls.count == 1 && [urls.firstObject.path isEqualToString:image], @"native image file URL missing");
-    require([[board dataForType:NSPasteboardTypePNG] isEqualToData:png], @"native PNG content missing or altered");
+    NSData *readback = [board dataForType:NSPasteboardTypePNG];
+    require([readback isEqualToData:png], @"native PNG content missing or altered");
+    NSBitmapImageRep *decoded = [NSBitmapImageRep imageRepWithData:readback];
+    require(decoded && decoded.pixelsWide == 1 && decoded.pixelsHigh == 1 &&
+            [decoded colorAtX:0 y:0] != nil, @"native PNG could not be decoded");
+    require(![[board stringForType:NSPasteboardTypeString] isEqualToString:@"previous clipboard"],
+            @"previous text clipboard survived file publication");
     const char *multiple[] = {image.UTF8String, other.UTF8String};
     require(writeClipboardFilePaths(multiple, 2, name) >= 0, @"multi-file publication failed");
     urls = [board readObjectsForClasses:@[[NSURL class]] options:options];

@@ -303,4 +303,51 @@ void ClipboardTests::fileBundleRoundTrip()
   QCOMPARE(result.readAll(), bytes);
 }
 
+void ClipboardTests::fileCopyReplacesPreviousText()
+{
+  QTemporaryDir source;
+  QVERIFY(source.isValid());
+  const auto path = source.filePath("arbitrary.fixture");
+  QFile file(path);
+  QVERIFY(file.open(QIODevice::WriteOnly));
+  QCOMPARE(file.write("A\0B", 3), qint64(3));
+  file.close();
+  const auto bundle = deskflow::fileclipboard::pack({path});
+  QVERIFY(deskflow::fileclipboard::valid(bundle));
+
+  Clipboard outgoing;
+  QVERIFY(outgoing.open(0));
+  outgoing.add(IClipboard::Format::Files, bundle);
+  outgoing.close();
+  const auto payload = outgoing.marshall();
+  QVERIFY(IClipboard::validMarshalledData(payload));
+  Clipboard incoming;
+  incoming.unmarshall(payload, 0);
+  Clipboard destination;
+  QVERIFY(destination.open(0));
+  destination.add(IClipboard::Format::Text, kTestString1);
+  destination.close();
+  QVERIFY(Clipboard::copy(&destination, &incoming));
+  QVERIFY(destination.open(0));
+  QVERIFY(!destination.has(IClipboard::Format::Text));
+  QVERIFY(destination.has(IClipboard::Format::Files));
+  QCOMPARE(destination.get(IClipboard::Format::Files), bundle);
+  destination.close();
+}
+
+void ClipboardTests::invalidFileCopyPreservesPreviousText()
+{
+  Clipboard outgoing, destination;
+  QVERIFY(outgoing.open(0));
+  outgoing.add(IClipboard::Format::Files, "invalid");
+  outgoing.close();
+  QVERIFY(destination.open(0));
+  destination.add(IClipboard::Format::Text, kTestString1);
+  destination.close();
+  QVERIFY(!Clipboard::copy(&destination, &outgoing));
+  QVERIFY(destination.open(0));
+  QCOMPARE(destination.get(IClipboard::Format::Text), kTestString1);
+  destination.close();
+}
+
 QTEST_MAIN(ClipboardTests)

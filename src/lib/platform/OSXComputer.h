@@ -266,6 +266,8 @@ private:
   // clipboard stuff
   bool m_ownClipboard;
   EventQueueTimer *m_clipboardTimer;
+  mutable bool m_clipboardRetryPending = false;
+  unsigned int m_clipboardRetries = 0;
 
   EventQueueTimer *m_axTimer;
 

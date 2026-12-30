@@ -37,6 +37,7 @@ OSXClipboard::OSXClipboard() : m_time(0), m_pboard(nullptr)
     return;
   }
 
+  m_lastNativeChangeCount = getClipboardChangeCount();
   OSStatus syncErr = PasteboardSynchronize(m_pboard);
   if (syncErr != noErr) {
     LOG_WARN("failed to syncronize clipboard: error %i", syncErr);
@@ -54,13 +55,13 @@ bool OSXClipboard::empty()
   if (m_pboard == nullptr)
     return false;
 
-  m_publishedFileChangeCount = -1;
   OSStatus err = PasteboardClear(m_pboard);
   if (err != noErr) {
     LOG_WARN("failed to clear clipboard: error %i", err);
     return false;
   }
 
+  m_writing = true;
   return true;
 }
 
@@ -72,12 +73,15 @@ bool OSXClipboard::synchronize()
   PasteboardSyncFlags flags = PasteboardSynchronize(m_pboard);
   LOG_VERBOSE("flags: %x", flags);
 
-  // AppKit uses a different pasteboard client from the Carbon reader.
-  // Suppress only the exact native write we made; new local copies still sync.
-  if (m_publishedFileChangeCount >= 0) {
-    if (getClipboardChangeCount() == m_publishedFileChangeCount)
+  // Finder's native change count is authoritative: Carbon notifications can
+  // miss file-list changes or report ownership for a different pasteboard
+  // client. Own writes are baselined when the write completes.
+  const auto count = getClipboardChangeCount();
+  if (count >= 0) {
+    if (count == m_lastNativeChangeCount)
       return false;
-    m_publishedFileChangeCount = -1;
+    m_lastNativeChangeCount = count;
+    return true;
   }
 
   if ((flags & kPasteboardModified) && !(flags & kPasteboardClientIsOwner)) {
@@ -92,26 +96,7 @@ void OSXClipboard::add(Format format, const std::string &data)
     return;
 
   if (format == Format::Files) {
-    const auto paths = deskflow::fileclipboard::materialize(data);
-    if (paths.isEmpty()) {
-      LOG_WARN("received file clipboard could not be staged locally");
-      return;
-    }
-    std::vector<QByteArray> utf8Paths;
-    std::vector<const char *> nativePaths;
-    utf8Paths.reserve(paths.size());
-    nativePaths.reserve(paths.size());
-    for (const auto &path : paths)
-      utf8Paths.push_back(path.toUtf8());
-    for (const auto &path : utf8Paths)
-      nativePaths.push_back(path.constData());
-    m_publishedFileChangeCount = writeClipboardFilePaths(nativePaths.data(), nativePaths.size(), nullptr);
-    if (m_publishedFileChangeCount < 0) {
-      LOG_WARN("failed to publish received file clipboard to macOS pasteboard");
-      return;
-    }
-    PasteboardSynchronize(m_pboard);
-    LOG_INFO("published %zu received file(s) to macOS clipboard", nativePaths.size());
+    writeFiles(data);
     return;
   }
   LOG_DEBUG("add %d bytes to clipboard format: %d", data.size(), format);
@@ -144,6 +129,37 @@ void OSXClipboard::add(Format format, const std::string &data)
   }
 }
 
+bool OSXClipboard::writeFiles(const std::string &bundle)
+{
+  const auto paths = deskflow::fileclipboard::materialize(bundle);
+  if (paths.isEmpty()) {
+    LOG_WARN("received file clipboard could not be staged locally");
+    return false;
+  }
+  std::vector<QByteArray> utf8Paths;
+  std::vector<const char *> nativePaths;
+  utf8Paths.reserve(paths.size());
+  nativePaths.reserve(paths.size());
+  for (const auto &path : paths)
+    utf8Paths.push_back(path.toUtf8());
+  for (const auto &path : utf8Paths)
+    nativePaths.push_back(path.constData());
+
+  // Do not empty the Carbon pasteboard first; the native writer owns the
+  // complete file-list replacement, after staging and validating the paths.
+  const auto writtenCount = writeClipboardFilePaths(nativePaths.data(), nativePaths.size(), nullptr);
+  m_writing = false;
+  if (writtenCount < 0) {
+    LOG_WARN("failed to publish received file clipboard to macOS pasteboard");
+    return false;
+  }
+  m_lastNativeChangeCount = writtenCount;
+  if (m_pboard)
+    PasteboardSynchronize(m_pboard);
+  LOG_INFO("published %zu received file(s) to macOS clipboard", nativePaths.size());
+  return true;
+}
+
 bool OSXClipboard::open(Time time) const
 {
   if (m_pboard == nullptr)
@@ -157,7 +173,10 @@ bool OSXClipboard::open(Time time) const
 void OSXClipboard::close() const
 {
   LOG_DEBUG("closing clipboard");
-  /* not needed */
+  if (m_writing) {
+    m_lastNativeChangeCount = getClipboardChangeCount();
+    m_writing = false;
+  }
 }
 
 IClipboard::Time OSXClipboard::getTime() const
@@ -170,13 +189,11 @@ bool OSXClipboard::has(Format format) const
   if (m_pboard == nullptr)
     return false;
 
+  if (format == Format::Files)
+    return clipboardHasFilePaths(nullptr) != 0;
   PasteboardItemID item;
   if (PasteboardGetItemIdentifier(m_pboard, (CFIndex)1, &item) != noErr)
     return false;
-  if (format == Format::Files) {
-    PasteboardFlavorFlags flags;
-    return PasteboardGetItemFlavorFlags(m_pboard, item, CFSTR("public.file-url"), &flags) == noErr;
-  }
 
   for (ConverterList::const_iterator index = m_converters.begin(); index != m_converters.end(); ++index) {
     IOSXClipboardConverter *converter = *index;
@@ -205,21 +222,25 @@ std::string OSXClipboard::get(Format format) const
     return result;
 
   if (format == Format::Files) {
-    ItemCount count = 0;
-    if (PasteboardGetItemCount(m_pboard, &count) != noErr || count == 0 ||
-        static_cast<size_t>(count) > deskflow::fileclipboard::kMaxFiles)
+    const auto sequence = getClipboardChangeCount();
+    const auto nativePaths = copyClipboardFilePaths(nullptr);
+    if (!nativePaths)
       return {};
-    QByteArray uris;
-    for (ItemCount i = 1; i <= count; ++i) {
-      CFDataRef bytes = nullptr;
-      if (PasteboardGetItemIdentifier(m_pboard, i, &item) != noErr ||
-          PasteboardCopyItemFlavorData(m_pboard, item, CFSTR("public.file-url"), &bytes) != noErr || !bytes)
-        return {};
-      uris.append(reinterpret_cast<const char *>(CFDataGetBytePtr(bytes)), CFDataGetLength(bytes));
-      uris.append('\n');
-      CFRelease(bytes);
+    QStringList paths;
+    const auto count = CFArrayGetCount(nativePaths);
+    if (count > 0 && static_cast<size_t>(count) <= deskflow::fileclipboard::kMaxFiles) {
+      for (CFIndex i = 0; i < count; ++i)
+        paths.append(QString::fromCFString(static_cast<CFStringRef>(CFArrayGetValueAtIndex(nativePaths, i))));
     }
-    return deskflow::fileclipboard::pack(deskflow::fileclipboard::pathsFromUris(uris));
+    CFRelease(nativePaths);
+    auto bundle = deskflow::fileclipboard::pack(paths);
+    if (getClipboardChangeCount() != sequence)
+      return {}; // a newer copy superseded this file read
+    if (bundle.empty())
+      LOG_WARN("macOS file clipboard could not be packed (unreadable, unsupported or oversized selection)");
+    else
+      LOG_INFO("packed %zu macOS clipboard file(s), %zu bytes", static_cast<size_t>(paths.size()), bundle.size());
+    return bundle;
   }
   if (PasteboardGetItemIdentifier(m_pboard, (CFIndex)1, &item) != noErr)
     return result;

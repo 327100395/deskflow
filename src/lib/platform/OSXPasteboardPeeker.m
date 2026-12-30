@@ -82,6 +82,59 @@ long long writeClipboardFilePaths(const char *const *paths, size_t count, CFStri
   }
 }
 
+int clipboardHasFilePaths(CFStringRef name)
+{
+  @autoreleasepool {
+    NSPasteboard *board = name ? [NSPasteboard pasteboardWithName:(__bridge NSString *)name]
+                               : NSPasteboard.generalPasteboard;
+    if (!board)
+      return 0;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    if ([board.types containsObject:NSPasteboardTypeFileURL] ||
+        [board.types containsObject:NSFilenamesPboardType])
+      return 1;
+#pragma clang diagnostic pop
+    return [board canReadObjectForClasses:@[[NSURL class]]
+                                  options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+  }
+}
+
+CFArrayRef copyClipboardFilePaths(CFStringRef name)
+{
+  @autoreleasepool {
+    NSPasteboard *board = name ? [NSPasteboard pasteboardWithName:(__bridge NSString *)name]
+                               : NSPasteboard.generalPasteboard;
+    if (!board)
+      return NULL;
+    NSDictionary *options = @{NSPasteboardURLReadingFileURLsOnlyKey: @YES};
+    NSArray *urls = [board readObjectsForClasses:@[[NSURL class]] options:options];
+    NSMutableArray<NSString *> *paths = [NSMutableArray arrayWithCapacity:urls.count];
+    for (NSURL *url in urls) {
+      NSString *path = url.path;
+      if (!url.isFileURL || !path.isAbsolutePath ||
+          (url.host.length && ![url.host isEqualToString:@"localhost"]))
+        return NULL;
+      [paths addObject:path];
+    }
+    // Some older file managers provide a legacy filename array.
+    if (paths.count == 0) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+      NSArray *legacy = [board propertyListForType:NSFilenamesPboardType];
+#pragma clang diagnostic pop
+      if ([legacy isKindOfClass:NSArray.class]) {
+        for (id path in legacy) {
+          if (![path isKindOfClass:NSString.class] || ![(NSString *)path isAbsolutePath])
+            return NULL;
+          [paths addObject:path];
+        }
+      }
+    }
+    return (CFArrayRef)CFRetain((__bridge CFArrayRef)paths);
+  }
+}
+
 long long getClipboardChangeCount(void)
 {
   @autoreleasepool {

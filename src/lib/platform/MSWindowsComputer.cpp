@@ -20,6 +20,7 @@
 #include "deskflow/App.h"
 #include "deskflow/ClientApp.h"
 #include "deskflow/Clipboard.h"
+#include "deskflow/FileClipboardBundle.h"
 #include "deskflow/DisplayException.h"
 #include "deskflow/KeyMap.h"
 #include "platform/MSWindowsClipboard.h"
@@ -185,6 +186,14 @@ void MSWindowsComputer::enable()
 
   // Baseline the sequence: enabling sharing must not upload a stale clipboard.
   m_clipboardSequenceNumber = GetClipboardSequenceNumber();
+  m_clipboardOwnerWindow = GetClipboardOwner();
+  m_clipboardHasFiles = IsClipboardFormatAvailable(CF_HDROP) != 0;
+  m_clipboardNotificationPending = false;
+  m_clipboardRetryPending = false;
+  m_clipboardRetries = 0;
+  // Poll independently of cursor switches or delivery of shell notifications.
+  m_clipboardWatchTimer = m_events->newTimer(0.2, nullptr);
+  m_events->addHandler(EventTypes::Timer, m_clipboardWatchTimer, [this](const auto &) { checkClipboards(); });
   // install our clipboard listener
   if (!AddClipboardFormatListener(m_window)) {
     LOG_WARN("failed to add the clipboard format listener: %d", GetLastError());
@@ -224,6 +233,12 @@ void MSWindowsComputer::disable()
   // stop snooping the clipboard
   if (!RemoveClipboardFormatListener(m_window)) {
     LOG_WARN("failed to remove the clipboard format listener: %d", GetLastError());
+  }
+
+  if (m_clipboardWatchTimer != nullptr) {
+    m_events->removeHandler(EventTypes::Timer, m_clipboardWatchTimer);
+    m_events->deleteTimer(m_clipboardWatchTimer);
+    m_clipboardWatchTimer = nullptr;
   }
 
   // uninstall fix timer
@@ -324,7 +339,15 @@ bool MSWindowsComputer::setClipboard(ClipboardID, const IClipboard *src)
 {
   MSWindowsClipboard dst(m_window);
   if (src != nullptr) {
-    // save clipboard data
+    if (!src->open(0))
+      return false;
+    const bool hasFiles = src->has(IClipboard::Format::Files);
+    const auto bundle = hasFiles ? src->get(IClipboard::Format::Files) : std::string{};
+    src->close();
+    // A file selection is not auxiliary text or an icon preview. Write the
+    // whole native file clipboard after the files have been staged.
+    if (hasFiles)
+      return dst.writeFiles(bundle);
     return Clipboard::copy(&dst, src);
   } else {
     // assert clipboard ownership
@@ -339,11 +362,40 @@ bool MSWindowsComputer::setClipboard(ClipboardID, const IClipboard *src)
 
 void MSWindowsComputer::checkClipboards()
 {
+  if (!m_isEnabled)
+    return;
   const DWORD sequence = GetClipboardSequenceNumber();
-  if (sequence && sequence != m_clipboardSequenceNumber) {
-    m_clipboardSequenceNumber = sequence;
-    onClipboardChange();
-  }
+  const HWND owner = GetClipboardOwner();
+  const bool hasFiles = IsClipboardFormatAvailable(CF_HDROP) != 0;
+  const bool changed = sequence && (sequence != m_clipboardSequenceNumber ||
+                                     owner != m_clipboardOwnerWindow || hasFiles != m_clipboardHasFiles);
+  if (!changed && !m_clipboardNotificationPending && !m_clipboardRetryPending)
+    return;
+
+  // Explorer/OLE may publish a delayed-rendered file list and hold the
+  // clipboard briefly. Never consume the change while it is still locked.
+  if (!OpenClipboard(nullptr))
+    return;
+  const DWORD lockedSequence = GetClipboardSequenceNumber();
+  const HWND lockedOwner = GetClipboardOwner();
+  const bool lockedHasFiles = IsClipboardFormatAvailable(CF_HDROP) != 0;
+  const bool ours = MSWindowsClipboard::isOwnedByDeskflow();
+  CloseClipboard();
+  if (changed || lockedSequence != m_clipboardSequenceNumber ||
+      lockedOwner != m_clipboardOwnerWindow || lockedHasFiles != m_clipboardHasFiles)
+    m_clipboardRetries = 0;
+  const bool retry = m_clipboardRetryPending;
+  m_clipboardSequenceNumber = lockedSequence;
+  m_clipboardOwnerWindow = lockedOwner;
+  m_clipboardHasFiles = lockedHasFiles;
+  m_clipboardNotificationPending = false;
+  m_clipboardRetryPending = false;
+  if (ours)
+    return;
+  if (retry && ++m_clipboardRetries > 8)
+    return;
+
+  onClipboardChange();
 }
 
 void MSWindowsComputer::openScreensaver(bool notify)
@@ -410,8 +462,50 @@ void *MSWindowsComputer::getEventTarget() const
 
 bool MSWindowsComputer::getClipboard(ClipboardID, IClipboard *dst) const
 {
-  MSWindowsClipboard src(m_window);
-  return Clipboard::copy(dst, &src);
+  // For a native read we do not need ownership of the source clipboard.
+  MSWindowsClipboard src(nullptr);
+  if (!src.open(0)) {
+    m_clipboardRetryPending = true;
+    return false;
+  }
+  if (!src.has(IClipboard::Format::Files)) {
+    src.close();
+    const bool copied = Clipboard::copy(dst, &src);
+    if (!copied)
+      m_clipboardRetryPending = true;
+    return copied;
+  }
+
+  // Read the file list before attempting text/HTML/bitmap conversions. In
+  // particular, do not treat Explorer's preview representations as the copy.
+  const auto owner = GetClipboardOwner();
+  const auto paths = src.getFilePaths();
+  src.close();
+  const auto sequence = GetClipboardSequenceNumber();
+  if (paths.isEmpty() || owner != GetClipboardOwner()) {
+    m_clipboardRetryPending = true;
+    return false;
+  }
+
+  // Read the actual files with the global clipboard lock released.
+  const auto bundle = deskflow::fileclipboard::pack(paths);
+  if (sequence != GetClipboardSequenceNumber() || owner != GetClipboardOwner()) {
+    m_clipboardRetryPending = true;
+    return false; // no stale transfer after a newer copy
+  }
+  if (bundle.empty()) {
+    LOG_WARN("Windows file clipboard could not be packed (unreadable, unsupported or oversized selection)");
+    return false;
+  }
+  if (!dst->open(0))
+    return false;
+  const bool copied = dst->empty();
+  if (copied)
+    dst->add(IClipboard::Format::Files, bundle);
+  dst->close();
+  if (copied)
+    LOG_INFO("packed %zu Windows clipboard file(s), %zu bytes", static_cast<size_t>(paths.size()), bundle.size());
+  return copied;
 }
 
 void MSWindowsComputer::getShape(int32_t &x, int32_t &y, int32_t &w, int32_t &h) const
@@ -925,16 +1019,13 @@ bool MSWindowsComputer::onEvent(HWND, UINT msg, WPARAM wParam, LPARAM lParam, LR
 {
   switch (msg) {
 
-  case WM_CLIPBOARDUPDATE: {
-    DWORD clipboardSequenceNumber = GetClipboardSequenceNumber();
-    LOG_DEBUG("clipboard update: sequence number %d, current %d", clipboardSequenceNumber, m_clipboardSequenceNumber);
-
-    if (clipboardSequenceNumber && (clipboardSequenceNumber != m_clipboardSequenceNumber)) {
-      m_clipboardSequenceNumber = clipboardSequenceNumber;
-      onClipboardChange();
-    }
-    return 0; // message processed
-  }
+  case WM_CLIPBOARDUPDATE:
+    // Do not discard a notification solely because the sequence is unchanged;
+    // OLE clipboard data can be rendered lazily. The timer will read it once
+    // the producer has released the clipboard.
+    m_clipboardNotificationPending = true;
+    *result = 0;
+    return true;
 
   case WM_DISPLAYCHANGE:
     return onDisplayChange();
@@ -1335,14 +1426,11 @@ bool MSWindowsComputer::onDisplayChange()
 
 void MSWindowsComputer::onClipboardChange()
 {
-  // WM_CLIPBOARDUPDATE is sequence-deduplicated by the caller. Do not
-  // require prior Deskflow ownership: consecutive local copies are distinct.
-  m_ownClipboard = MSWindowsClipboard::isOwnedByDeskflow();
-  if (!m_ownClipboard) {
-    LOG_DEBUG("local clipboard updated");
-    sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardClipboard);
-    sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardSelection);
-  }
+  // Called only after the monitor has verified external ownership.
+  m_ownClipboard = false;
+  LOG_DEBUG("local clipboard updated (file list: %d)", m_clipboardHasFiles);
+  sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardClipboard);
+  sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardSelection);
 }
 
 void MSWindowsComputer::warpCursorNoFlush(int32_t x, int32_t y)

@@ -289,6 +289,7 @@ private:
 
   // timer for periodically checking stuff that requires polling
   EventQueueTimer *m_fixTimer = nullptr;
+  EventQueueTimer *m_clipboardWatchTimer = nullptr;
 
   // the keyboard layout to use when off primary computer
   HKL m_keyLayout = nullptr;
@@ -302,6 +303,11 @@ private:
   // owner and as a link in the clipboard viewer chain.
   HWND m_window = nullptr;
   DWORD m_clipboardSequenceNumber = 0;
+  HWND m_clipboardOwnerWindow = nullptr;
+  bool m_clipboardHasFiles = false;
+  bool m_clipboardNotificationPending = false;
+  mutable bool m_clipboardRetryPending = false;
+  unsigned int m_clipboardRetries = 0;
   bool m_ownClipboard = false;
 
   // one desk per desktop and a cond var to communicate with it

@@ -10,6 +10,7 @@
 
 #include "deskflow/IClipboard.h"
 
+#include <QStringList>
 #include <mutex>
 #include <vector>
 
@@ -53,6 +54,10 @@ public:
   Time getTime() const override;
   bool has(Format) const override;
   std::string get(Format) const override;
+
+  // Snapshot native file paths while the clipboard is open; read file contents after closing it.
+  QStringList getFilePaths() const;
+  bool writeFiles(const std::string &bundle);
 
   void setFacade(IMSWindowsClipboardFacade &facade);
 

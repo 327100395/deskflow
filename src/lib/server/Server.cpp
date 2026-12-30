@@ -1618,7 +1618,9 @@ void Server::onClipboardChanged(const BaseClientProxy *sender, ClipboardID id, u
   const bool hasFiles = candidate.has(IClipboard::Format::Files);
   candidate.close();
   const bool changed = data != clipboard.m_clipboardData;
-  if (!changed && !clipboard.m_pendingLegacyGrab && clipboard.m_clipboardOwner == getName(sender)) {
+  // A fresh native file copy is a new delivery even if its bytes match the
+  // last copy: the peer may have failed to publish it or joined since then.
+  if (!hasFiles && !changed && !clipboard.m_pendingLegacyGrab && clipboard.m_clipboardOwner == getName(sender)) {
     return;
   }
   if (changed && !Clipboard::copy(&clipboard.m_clipboard, &candidate)) {

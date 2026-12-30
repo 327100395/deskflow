@@ -21,6 +21,10 @@ extern "C"
   // Returns the resulting change count, or -1 on failure.
   long long writeClipboardFilePaths(const char *const *paths, size_t count, CFStringRef name);
   long long getClipboardChangeCount(void);
+  // Caller owns the returned array of absolute file-system paths (may be empty).
+  // NULL indicates an unavailable or invalid file list; name == NULL uses the system clipboard.
+  CFArrayRef copyClipboardFilePaths(CFStringRef name);
+  int clipboardHasFilePaths(CFStringRef name);
 
 #if defined(__cplusplus)
 }

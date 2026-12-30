@@ -13,8 +13,12 @@
 
 #include "deskflow/FileClipboardBundle.h"
 #include <QFile>
+#include <QFileInfo>
 #include <QTemporaryDir>
 #include <QtEndian>
+#include <cstring>
+#include <shellapi.h>
+#include <shlobj.h>
 
 void MSWindowsClipboardTests::initTestCase()
 {
@@ -229,6 +233,62 @@ void MSWindowsClipboardTests::nativeFileClipboardRoundTrip()
     QCOMPARE(clipboard.get(IClipboard::Format::Files), bundle);
     clipboard.close();
   }
+}
+
+void MSWindowsClipboardTests::externalFileDropReplacesPreviousClipboard()
+{
+  // A native file selection made without Deskflow's writer or ownership tag.
+  QTemporaryDir dir;
+  QVERIFY(dir.isValid());
+  const auto path = dir.filePath(QStringLiteral("external fixture.bin"));
+  QFile file(path);
+  QVERIFY(file.open(QIODevice::WriteOnly));
+  QCOMPARE(file.write("a\0b", 3), qint64(3));
+  file.close();
+  const auto owner = CreateWindowExW(0, L"STATIC", L"Deskflow clipboard test", 0, 0, 0, 0, 0,
+                                      HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
+  QVERIFY(owner != nullptr);
+  auto names = path.toStdWString();
+  names.append(2, L'\0');
+  const auto bytes = names.size() * sizeof(wchar_t);
+  const auto memory = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, sizeof(DROPFILES) + bytes);
+  QVERIFY(memory != nullptr);
+  auto *header = static_cast<DROPFILES *>(GlobalLock(memory));
+  QVERIFY(header != nullptr);
+  header->pFiles = sizeof(DROPFILES);
+  header->fWide = TRUE;
+  std::memcpy(reinterpret_cast<char *>(header) + sizeof(DROPFILES), names.data(), bytes);
+  GlobalUnlock(memory);
+  QVERIFY(OpenClipboard(owner));
+  QVERIFY(EmptyClipboard());
+  QVERIFY(SetClipboardData(CF_HDROP, memory) != nullptr);
+  QVERIFY(CloseClipboard());
+
+  MSWindowsClipboard reader(nullptr);
+  QVERIFY(reader.open(0));
+  QVERIFY(reader.has(IClipboard::Format::Files));
+  QVERIFY(!reader.isOwnedByDeskflow());
+  const auto paths = reader.getFilePaths();
+  reader.close();
+  QCOMPARE(paths.size(), 1);
+  QCOMPARE(QFileInfo(paths.front()).canonicalFilePath(), QFileInfo(path).canonicalFilePath());
+  const auto bundle = deskflow::fileclipboard::pack(paths);
+  QVERIFY(deskflow::fileclipboard::valid(bundle));
+
+  MSWindowsClipboard writer(owner);
+  QVERIFY(writer.open(0));
+  QVERIFY(writer.emptyUnowned());
+  writer.add(IClipboard::Format::Text, "previous clipboard");
+  writer.close();
+  QVERIFY(writer.writeFiles(bundle));
+  QVERIFY(reader.open(0));
+  QVERIFY(!reader.has(IClipboard::Format::Text));
+  QVERIFY(reader.has(IClipboard::Format::Files));
+  QVERIFY(reader.isOwnedByDeskflow());
+  QCOMPARE(reader.get(IClipboard::Format::Files), bundle);
+  QVERIFY(IsClipboardFormatAvailable(RegisterClipboardFormatW(L"Preferred DropEffect")));
+  reader.close();
+  DestroyWindow(owner);
 }
 
 QTEST_MAIN(MSWindowsClipboardTests)

@@ -35,6 +35,7 @@ public:
   std::string get(Format) const override;
 
   bool synchronize();
+  bool writeFiles(const std::string &bundle);
 
 private:
   void clearConverters();
@@ -45,7 +46,8 @@ private:
   mutable Time m_time;
   ConverterList m_converters;
   PasteboardRef m_pboard;
-  long long m_publishedFileChangeCount = -1;
+  mutable long long m_lastNativeChangeCount = -1;
+  mutable bool m_writing = false;
 };
 
 //! Clipboard format converter interface
