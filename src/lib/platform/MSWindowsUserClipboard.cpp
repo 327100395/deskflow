@@ -372,6 +372,12 @@ Result runInteractiveChild(bool publish, std::string_view bundle)
     }
     if (available == 0) {
       if (WaitForSingleObject(process.value, 10) == WAIT_OBJECT_0) {
+        // The child can write its final status between our initial peek and
+        // the wait completing. Drain the response after exit as well; a
+        // successful one-byte publication must not be mistaken for failure.
+        DWORD remaining = 0;
+        if (PeekNamedPipe(read.value, nullptr, 0, nullptr, &remaining, nullptr) && remaining != 0)
+          continue;
         finished = true;
         break;
       }
@@ -396,12 +402,18 @@ Result runInteractiveChild(bool publish, std::string_view bundle)
   if (writer.joinable())
     writer.join();
   DWORD code = 1;
-  if (!GetExitCodeProcess(process.value, &code) || code != 0)
+  if (!GetExitCodeProcess(process.value, &code) || code != 0) {
+    LOG_WARN("interactive file clipboard helper exited unsuccessfully: %lu", code);
     return {Status::Retry, {}};
+  }
 
   if (!publish && ((originalSequence && originalSequence != GetClipboardSequenceNumber()) ||
                    originalOwner != GetClipboardOwner()))
     return {Status::Retry, {}};
+  if (output.empty()) {
+    LOG_WARN("interactive file clipboard helper returned no response");
+    return {Status::Retry, {}};
+  }
   return decodeResponse(std::move(output));
 }
 } // namespace
