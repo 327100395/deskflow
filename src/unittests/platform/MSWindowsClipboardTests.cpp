@@ -299,4 +299,35 @@ void MSWindowsClipboardTests::externalFileDropReplacesPreviousClipboard()
   DestroyWindow(owner);
 }
 
+void MSWindowsClipboardTests::userPublicationSurvivesNativeOwnerExit()
+{
+  QTemporaryDir source;
+  QVERIFY(source.isValid());
+  const auto path = source.filePath(QStringLiteral("user stage fixture.bin"));
+  QFile file(path);
+  QVERIFY(file.open(QIODevice::WriteOnly));
+  QCOMPARE(file.write("x\0y", 3), qint64(3));
+  file.close();
+  const auto bundle = deskflow::fileclipboard::pack({path});
+  QVERIFY(deskflow::fileclipboard::valid(bundle));
+
+  const auto paths = deskflow::fileclipboard::materializeForUserPublication(bundle);
+  QVERIFY(!paths.isEmpty());
+  QVERIFY(MSWindowsClipboard::writeUserFilePaths(paths, GetClipboardSequenceNumber()));
+
+  // The temporary native owner window is already destroyed. Both the
+  // published file formats and the actual staged contents must remain usable.
+  MSWindowsClipboard reader(nullptr);
+  QVERIFY(reader.open(0));
+  QVERIFY(reader.has(IClipboard::Format::Files));
+  QVERIFY(reader.isOwnedByDeskflow());
+  QCOMPARE(reader.get(IClipboard::Format::Files), bundle);
+  reader.close();
+
+  // Remove only this test's own staging directory.
+  QCOMPARE(deskflow::fileclipboard::pack(paths), bundle);
+  deskflow::fileclipboard::finishUserPublication(paths, false);
+  QVERIFY(!QFileInfo::exists(paths.front()));
+}
+
 QTEST_MAIN(MSWindowsClipboardTests)

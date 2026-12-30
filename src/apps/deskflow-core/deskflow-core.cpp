@@ -75,9 +75,13 @@ int main(int argc, char **argv)
   // The service can launch this exact executable in the logged-on user's
   // context for an isolated native file read. Do not start the regular app,
   // log stream, single-instance lock, input hooks, or network endpoints.
-  if (argc == 2 && std::string_view(argv[1]) == deskflow::platform::userclipboard::kProbeArgument) {
-    QCoreApplication clipboardProbe(argc, argv);
-    return deskflow::platform::userclipboard::runProbe();
+  if (argc == 2) {
+    using namespace deskflow::platform::userclipboard;
+    const std::string_view mode(argv[1]);
+    if (mode == kProbeArgument || mode == kPublishArgument) {
+      QCoreApplication clipboardHelper(argc, argv);
+      return mode == kProbeArgument ? runProbe() : runPublish();
+    }
   }
   ArchMiscWindows::setInstanceWin32(GetModuleHandle(nullptr));
 #endif

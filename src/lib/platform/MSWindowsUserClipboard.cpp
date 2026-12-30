@@ -7,6 +7,7 @@
 
 #include "base/Log.h"
 #include "deskflow/FileClipboardBundle.h"
+#include "platform/MSWindowsClipboard.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
@@ -18,6 +19,7 @@
 #include <array>
 #include <cwchar>
 #include <iterator>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -135,7 +137,7 @@ Result decodeResponse(std::string output)
     return {status, std::move(output)};
   }
   if (output.empty() && (status == Status::NoFiles || status == Status::Retry ||
-                         status == Status::Invalid || status == Status::Owned))
+                         status == Status::Invalid || status == Status::Owned || status == Status::Published))
     return {status, {}};
   return {Status::Retry, {}};
 }
@@ -204,14 +206,62 @@ int runProbe()
   return 0;
 }
 
-Result probeFromSystemCore()
+int runPublish()
+{
+  // Read bounded, validated bytes from the inherited pipe and stage them with
+  // the interactive user's environment/token. No SYSTEM temporary directory.
+  const auto sequence = GetClipboardSequenceNumber();
+  Status status = Status::Retry;
+  if (!isLocalSystem()) {
+    const auto input = GetStdHandle(STD_INPUT_HANDLE);
+    std::string bundle;
+    std::array<char, 64 * 1024> buffer{};
+    bool finished = false;
+    if (input && input != INVALID_HANDLE_VALUE) {
+      for (;;) {
+        DWORD size = 0;
+        if (!ReadFile(input, buffer.data(), static_cast<DWORD>(buffer.size()), &size, nullptr)) {
+          finished = GetLastError() == ERROR_BROKEN_PIPE;
+          break;
+        }
+        if (size == 0) {
+          finished = true;
+          break;
+        }
+        if (size > fileclipboard::kMaxBundleBytes - bundle.size())
+          break;
+        bundle.append(buffer.data(), size);
+      }
+    }
+    if (finished && fileclipboard::valid(bundle)) {
+      const auto paths = fileclipboard::materializeForUserPublication(bundle);
+      if (!paths.isEmpty()) {
+        const bool published = MSWindowsClipboard::writeUserFilePaths(paths, sequence);
+        fileclipboard::finishUserPublication(paths, published);
+        status = published ? Status::Published : Status::Retry;
+      } else {
+        status = Status::Invalid;
+      }
+    } else {
+      status = Status::Invalid;
+    }
+  }
+  const auto output = GetStdHandle(STD_OUTPUT_HANDLE);
+  const char code = static_cast<char>(status);
+  return output && output != INVALID_HANDLE_VALUE && writeBytes(output, &code, 1) ? 0 : 1;
+}
+
+namespace {
+Result runInteractiveChild(bool publish, std::string_view bundle)
 {
   // Desktop mode already sees the real user clipboard. Only service mode needs
   // a separate lower-privilege process, and never on the secure logon desktop.
   static const bool system = isLocalSystem();
   DWORD session = 0;
-  if (!system || !ProcessIdToSessionId(GetCurrentProcessId(), &session) || session == 0 || !interactiveDesktop())
+  if (!system)
     return {Status::NotRequired, {}};
+  if (!ProcessIdToSessionId(GetCurrentProcessId(), &session) || session == 0 || !interactiveDesktop())
+    return {publish ? Status::Retry : Status::NotRequired, {}};
 
   const auto originalSequence = GetClipboardSequenceNumber();
   const auto originalOwner = GetClipboardOwner();
@@ -222,8 +272,8 @@ Result probeFromSystemCore()
   }
   Handle token(rawToken);
 
-  // The core and helper live in the same session. Only these two explicitly
-  // listed handles are inherited by the child, not other service handles.
+  // The core and helper live in the same session. Only the explicitly
+  // listed local pipe and NUL handles are inherited, not service handles.
   SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
   HANDLE rawRead = nullptr, rawWrite = nullptr;
   if (!CreatePipe(&rawRead, &rawWrite, &sa, 0))
@@ -231,6 +281,12 @@ Result probeFromSystemCore()
   Handle read(rawRead), write(rawWrite);
   if (!SetHandleInformation(read.value, HANDLE_FLAG_INHERIT, 0))
     return {Status::Retry, {}};
+  Handle inputRead, inputWrite;
+  if (publish) {
+    if (!CreatePipe(&inputRead.value, &inputWrite.value, &sa, 0) ||
+        !SetHandleInformation(inputWrite.value, HANDLE_FLAG_INHERIT, 0))
+      return {Status::Retry, {}};
+  }
   Handle nul(CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                          &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
   if (!nul)
@@ -239,9 +295,10 @@ Result probeFromSystemCore()
   Attributes attributes;
   if (!attributes.list)
     return {Status::Retry, {}};
-  HANDLE inherited[] = {write.value, nul.value};
+  HANDLE inherited[] = {write.value, nul.value, inputRead.value};
+  const size_t inheritedSize = sizeof(HANDLE) * (publish ? 3 : 2);
   if (!UpdateProcThreadAttribute(attributes.list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited,
-                                 sizeof(inherited), nullptr, nullptr))
+                                 inheritedSize, nullptr, nullptr))
     return {Status::Retry, {}};
 
   wchar_t executable[32768]{};
@@ -252,13 +309,13 @@ Result probeFromSystemCore()
   // executable. Core handles the private flag before normal app/IPC startup.
   std::wstring command = L"\"";
   command.append(executable, length);
-  command += L"\" --clipboard-file-probe";
+  command += publish ? L"\" --clipboard-file-publish" : L"\" --clipboard-file-probe";
   wchar_t desktop[] = L"winsta0\\Default";
   STARTUPINFOEXW startup{};
   startup.StartupInfo.cb = sizeof(startup);
   startup.StartupInfo.lpDesktop = desktop;
   startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-  startup.StartupInfo.hStdInput = nul.value;
+  startup.StartupInfo.hStdInput = publish ? inputRead.value : nul.value;
   startup.StartupInfo.hStdError = nul.value;
   startup.StartupInfo.hStdOutput = write.value;
   startup.lpAttributeList = attributes.list;
@@ -278,7 +335,24 @@ Result probeFromSystemCore()
   }
   Handle process(info.hProcess), thread(info.hThread);
   write.close();
+  inputRead.close();
   nul.close();
+
+  // Feed a publication on a separate thread while the parent enforces the
+  // child deadline and drains its response. A timed-out/terminated child
+  // closes its input reader and unblocks the writer.
+  std::thread writer;
+  if (publish) {
+    try {
+      writer = std::thread([&]() {
+        writeBytes(inputWrite.value, bundle.data(), bundle.size());
+        inputWrite.close();
+      });
+    } catch (...) {
+      TerminateProcess(process.value, 1);
+      return {Status::Retry, {}};
+    }
+  }
 
   // Drain the pipe while the child runs (waiting first would deadlock for a
   // large bundle). Bound both memory and the time allowed to a file read.
@@ -314,17 +388,34 @@ Result probeFromSystemCore()
   if (!finished) {
     if (WaitForSingleObject(process.value, 0) != WAIT_OBJECT_0)
       TerminateProcess(process.value, 1);
-    LOG_WARN("interactive file clipboard reader failed or timed out");
+    if (writer.joinable())
+      writer.join();
+    LOG_WARN("interactive file clipboard helper failed or timed out");
     return {Status::Retry, {}};
   }
+  if (writer.joinable())
+    writer.join();
   DWORD code = 1;
   if (!GetExitCodeProcess(process.value, &code) || code != 0)
     return {Status::Retry, {}};
 
-  if ((originalSequence && originalSequence != GetClipboardSequenceNumber()) ||
-      originalOwner != GetClipboardOwner())
+  if (!publish && ((originalSequence && originalSequence != GetClipboardSequenceNumber()) ||
+                   originalOwner != GetClipboardOwner()))
     return {Status::Retry, {}};
   return decodeResponse(std::move(output));
+}
+} // namespace
+
+Result probeFromSystemCore()
+{
+  return runInteractiveChild(false, {});
+}
+
+Status publishFromSystemCore(std::string_view bundle)
+{
+  if (!fileclipboard::valid(bundle))
+    return Status::Invalid;
+  return runInteractiveChild(true, bundle).status;
 }
 
 } // namespace deskflow::platform::userclipboard

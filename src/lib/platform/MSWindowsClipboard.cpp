@@ -315,6 +315,54 @@ bool MSWindowsClipboard::writeFiles(const std::string &bundle)
   return written;
 }
 
+bool MSWindowsClipboard::writeUserFilePaths(const QStringList &paths, DWORD expectedSequence)
+{
+  // Fully materialize the handles before taking clipboard ownership. Use a
+  // real window: OpenClipboard(NULL) cannot own data after EmptyClipboard().
+  const auto drop = createFileDrop(paths);
+  if (!drop)
+    return false;
+  const auto marker = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, 1);
+  if (!marker) {
+    GlobalFree(drop);
+    return false;
+  }
+  const HWND owner = CreateWindowExW(0, L"STATIC", L"Deskflow file clipboard", 0, 0, 0, 0, 0,
+                                     HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
+  if (!owner) {
+    GlobalFree(marker);
+    GlobalFree(drop);
+    return false;
+  }
+
+  bool opened = false;
+  for (int attempt = 0; attempt < 10 && !opened; ++attempt) {
+    opened = OpenClipboard(owner) != FALSE;
+    if (!opened)
+      Sleep(10);
+  }
+
+  bool changed = false;
+  bool markerOwned = false;
+  bool dropConsumed = false;
+  if (opened && GetClipboardSequenceNumber() == expectedSequence && EmptyClipboard()) {
+    markerOwned = SetClipboardData(getOwnershipFormat(), marker) != nullptr;
+    if (markerOwned) {
+      dropConsumed = true; // publishFileDrop transfers ownership or frees it.
+      changed = publishFileDrop(drop);
+    }
+  }
+  if (opened)
+    CloseClipboard();
+  if (!markerOwned)
+    GlobalFree(marker);
+  if (!dropConsumed)
+    GlobalFree(drop);
+  // Every format is already rendered, so the clipboard survives this helper.
+  DestroyWindow(owner);
+  return changed;
+}
+
 void MSWindowsClipboard::clearConverters()
 {
   for (ConverterList::iterator index = m_converters.begin(); index != m_converters.end(); ++index) {

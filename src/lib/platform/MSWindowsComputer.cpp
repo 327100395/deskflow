@@ -347,8 +347,18 @@ bool MSWindowsComputer::setClipboard(ClipboardID, const IClipboard *src)
     src->close();
     // A file selection is not auxiliary text or an icon preview. Write the
     // whole native file clipboard after the files have been staged.
-    if (hasFiles)
-      return dst.writeFiles(bundle);
+    if (hasFiles) {
+      using namespace deskflow::platform::userclipboard;
+      const auto status = publishFromSystemCore(bundle);
+      if (status == Status::NotRequired)
+        return dst.writeFiles(bundle);
+      if (status == Status::Published) {
+        LOG_INFO("published received Windows file clipboard in interactive user context, %zu bytes", bundle.size());
+        return true;
+      }
+      LOG_WARN("could not publish received files in the interactive Windows user context");
+      return false;
+    }
     return Clipboard::copy(&dst, src);
   } else {
     // assert clipboard ownership

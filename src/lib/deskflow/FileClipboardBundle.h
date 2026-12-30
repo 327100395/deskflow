@@ -24,6 +24,10 @@ std::string pack(const QStringList &paths);
 bool valid(std::string_view bundle);
 // Restore into a private temporary directory. Returns no paths on any failure.
 QStringList materialize(std::string_view bundle);
+// A one-shot interactive user helper needs its published files to survive exit.
+// Use a bounded, per-user temporary staging root; keep only successful recent stages.
+QStringList materializeForUserPublication(std::string_view bundle);
+void finishUserPublication(const QStringList &paths, bool published);
 QStringList pathsFromUris(const QByteArray &uriList);
 QByteArray urisFromPaths(const QStringList &paths);
 

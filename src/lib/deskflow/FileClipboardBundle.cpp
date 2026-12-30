@@ -83,6 +83,44 @@ template <typename Callback> bool parse(std::string_view data, Callback entry)
   }
   return data.empty();
 }
+
+QStringList stageFiles(std::string_view bundle, const QString &directory)
+{
+  QStringList paths;
+  if (!parse(bundle, [&](const QString &name, std::string_view bytes) {
+        const auto path = QDir(directory).filePath(name);
+        QFile file(path);
+        if (!file.open(QIODevice::WriteOnly | QIODevice::NewOnly) ||
+            file.write(bytes.data(), static_cast<qint64>(bytes.size())) != static_cast<qint64>(bytes.size()) ||
+            !file.flush())
+          return false;
+        paths.append(path);
+        return true;
+      }))
+    return {};
+  return paths;
+}
+
+// The child runs under the interactive user's token/environment, never SYSTEM.
+// Use our own temp root and a separate content directory to avoid marker/name
+// collisions. Only marked direct subdirectories of the root may be pruned.
+QString userStageRoot()
+{
+  return QDir::temp().filePath(QStringLiteral("deskflow-user-clipboard-v1"));
+}
+
+bool ownedUserStage(const QFileInfo &info, const QString &root)
+{
+  if (!info.isDir() || info.isSymLink() ||
+      !info.fileName().startsWith(QStringLiteral("transfer-")) ||
+      info.absoluteDir().canonicalPath() != QDir(root).canonicalPath())
+    return false;
+  const QFileInfo marker(QDir(info.absoluteFilePath()).filePath(QStringLiteral(".deskflow-stage-v1")));
+  if (!marker.isFile() || marker.isSymLink())
+    return false;
+  QFile file(marker.absoluteFilePath());
+  return file.open(QIODevice::ReadOnly) && file.read(32) == QByteArrayLiteral("DFB1 user stage");
+}
 } // namespace
 
 std::string pack(const QStringList &paths)
@@ -143,22 +181,77 @@ QStringList materialize(std::string_view bundle)
   auto dir = std::make_unique<QTemporaryDir>(QDir::tempPath() + "/deskflow-clipboard-XXXXXX");
   if (!dir->isValid())
     return {};
-  QStringList paths;
-  if (!parse(bundle, [&](const QString &name, std::string_view bytes) {
-        const auto path = dir->filePath(name);
-        QFile file(path);
-        if (!file.open(QIODevice::WriteOnly | QIODevice::NewOnly) ||
-            file.write(bytes.data(), static_cast<qint64>(bytes.size())) != static_cast<qint64>(bytes.size()) ||
-            !file.flush())
-          return false;
-        paths.append(path);
-        return true;
-      }))
+  const auto paths = stageFiles(bundle, dir->path());
+  if (paths.isEmpty())
     return {};
   if (directories.size() >= 8)
     directories.erase(directories.begin());
   directories.push_back({hash, paths, std::move(dir)});
   return paths;
+}
+
+QStringList materializeForUserPublication(std::string_view bundle)
+{
+  if (!valid(bundle))
+    return {};
+  const auto root = userStageRoot();
+  if (!QDir().mkpath(root) || !QFileInfo(root).isDir() || QFileInfo(root).isSymLink())
+    return {};
+
+  QTemporaryDir stage(QDir(root).filePath(QStringLiteral("transfer-XXXXXX")));
+  if (!stage.isValid())
+    return {};
+  const auto content = stage.filePath(QStringLiteral("files"));
+  if (!QDir().mkpath(content))
+    return {};
+  const auto paths = stageFiles(bundle, content);
+  if (paths.isEmpty())
+    return {};
+  QFile marker(stage.filePath(QStringLiteral(".deskflow-stage-v1")));
+  if (!marker.open(QIODevice::WriteOnly | QIODevice::NewOnly) ||
+      marker.write("DFB1 user stage") != 15 || !marker.flush())
+    return {};
+  marker.close();
+
+  // The clipboard points at these paths after the one-shot helper exits.
+  // finishUserPublication retains successful stages and removes failed ones.
+  stage.setAutoRemove(false);
+  return paths;
+}
+
+void finishUserPublication(const QStringList &paths, bool published)
+{
+  if (paths.isEmpty())
+    return;
+  const auto root = userStageRoot();
+  if (QFileInfo(root).isSymLink())
+    return;
+  auto content = QFileInfo(paths.front()).absoluteDir();
+  if (content.dirName() != QStringLiteral("files") || !content.cdUp())
+    return;
+  const auto current = QFileInfo(content.absolutePath());
+  if (!ownedUserStage(current, root))
+    return;
+  if (!published) {
+    QDir(current.absoluteFilePath()).removeRecursively();
+    return;
+  }
+
+  // Retain the current and seven most recent older successful stages. Never
+  // delete unrelated directories, symlinks, or the newly published selection.
+  QDir directory(root);
+  const auto stages = directory.entryInfoList({QStringLiteral("transfer-*")},
+      QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks, QDir::Time);
+  unsigned int retained = 1;
+  for (const auto &stage : stages) {
+    if (stage.absoluteFilePath() == current.absoluteFilePath() || !ownedUserStage(stage, root))
+      continue;
+    if (retained < 8) {
+      ++retained;
+      continue;
+    }
+    QDir(stage.absoluteFilePath()).removeRecursively();
+  }
 }
 
 QStringList pathsFromUris(const QByteArray &uriList)

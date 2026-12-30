@@ -32,6 +32,7 @@ private Q_SLOTS:
   void preservesHealthyMacV5Bitmap();
   void nativeFileClipboardRoundTrip();
   void externalFileDropReplacesPreviousClipboard();
+  void userPublicationSurvivesNativeOwnerExit();
 
 private:
   Log m_log;

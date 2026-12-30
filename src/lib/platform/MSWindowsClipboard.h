@@ -58,6 +58,9 @@ public:
   // Snapshot native file paths while the clipboard is open; read file contents after closing it.
   QStringList getFilePaths() const;
   bool writeFiles(const std::string &bundle);
+  // Standalone user helper: fully render a file list with a native owner,
+  // without starting core logging or input hooks. Fence a newer local copy.
+  static bool writeUserFilePaths(const QStringList &paths, DWORD expectedSequence);
 
   void setFacade(IMSWindowsClipboardFacade &facade);
 

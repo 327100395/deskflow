@@ -7,10 +7,12 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 namespace deskflow::platform::userclipboard {
 
 inline constexpr char kProbeArgument[] = "--clipboard-file-probe";
+inline constexpr char kPublishArgument[] = "--clipboard-file-publish";
 
 enum class Status : uint8_t
 {
@@ -19,7 +21,8 @@ enum class Status : uint8_t
   Files,
   Retry,
   Invalid,
-  Owned
+  Owned,
+  Published
 };
 
 struct Result
@@ -31,6 +34,8 @@ struct Result
 // Called by the existing core on a native clipboard update. Only an interactive
 // SYSTEM core starts the restricted user-context child.
 Result probeFromSystemCore();
+// Publish received file bytes as the logged-on user, never SYSTEM.
+Status publishFromSystemCore(std::string_view bundle);
 
 // Read a native file selection in the current user context. No contents or paths
 // are logged, and regular-file validation is identical to direct desktop mode.
@@ -38,5 +43,6 @@ Result captureFileSelection();
 
 // Private one-shot mode, before normal core startup or its single-instance IPC.
 int runProbe();
+int runPublish();
 
 } // namespace deskflow::platform::userclipboard

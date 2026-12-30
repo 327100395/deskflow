@@ -208,6 +208,10 @@ void Computer::warpCursor(int32_t x, int32_t y)
 
 void Computer::setClipboard(ClipboardID id, const IClipboard *clipboard)
 {
+#if !defined(Q_OS_WIN) && !defined(Q_OS_MACOS)
+  // Windows and macOS native writers stage before replacing the clipboard.
+  // In service mode, pre-staging here as SYSTEM would produce unreadable
+  // paths and duplicate the interactive user's later file staging.
   if (clipboard && clipboard->open(0)) {
     const bool hasFiles = clipboard->has(IClipboard::Format::Files);
     const auto bundle = hasFiles ? clipboard->get(IClipboard::Format::Files) : std::string{};
@@ -217,6 +221,7 @@ void Computer::setClipboard(ClipboardID id, const IClipboard *clipboard)
       return;
     }
   }
+#endif
   if (!m_computer->setClipboard(id, clipboard))
     LOG_WARN("received clipboard payload could not replace the native clipboard");
 }
